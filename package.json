@@ -11,7 +11,6 @@
     "build:docker": "node build-docker.mjs",
     "build:soft": "tsc --noEmit false || true",
     "build:quiet": "tsc --noEmit false >/dev/null 2>&1 || true",
-
     "build:check": "eslint \"src/**/*.{ts,tsx,js}\" && tsc --project tsconfig.strict.json",
     "build:prod": "prisma generate && tsc --noEmit false --skipLibCheck --noUnusedLocals false --noUnusedParameters false",
     "build:prod:soft": "prisma generate && tsc --noEmit false || true",
@@ -30,6 +29,7 @@
     "@ai-sdk/openai": "^4.0.106",
     "@aws-sdk/client-s3": "^3.478.0",
     "@aws-sdk/s3-request-presigner": "^3.478.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@prisma/client": "^5.7.1",
     "@thatopen/components": "^3.2.1",
     "@thatopen/fragments": "^3.2.0",

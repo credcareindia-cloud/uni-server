@@ -32,6 +32,8 @@ import documentRoutes from './routes/documents.js';
 import estimateRoutes from './routes/estimates.js';
 import quoteRoutes from './routes/quotes.js';
 import { revitPublishRouter } from './routes/revit-publish.js';
+import aiAccessRoutes from './routes/ai-access.js';
+import { createMcpRouter } from './mcp/router.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { logger } from './utils/logger.js';
 import { startModelProcessingQueue } from './queue/index.js';
@@ -49,6 +51,9 @@ app.set('trust proxy', 1);
 app.use(helmet({
   crossOriginResourcePolicy: { policy: "cross-origin" }
 }));
+
+// AI tools (Claude, ChatGPT) call the MCP server and its OAuth endpoints from their own origins.
+app.use(createMcpRouter());
 
 // CORS configuration (supports exact origins and wildcard via regex)
 const allowedOrigins = (process.env.CORS_ORIGIN || 'http://localhost:3000,http://localhost:3001')
@@ -159,6 +164,7 @@ app.use('/api/qr-codes', qrCodeRoutes); // QR code API endpoints
 app.use('/api/documents', documentRoutes);
 app.use('/api/estimates', estimateRoutes);
 app.use('/api/quotes', quoteRoutes);
+app.use('/api/ai-access', aiAccessRoutes);
 app.use('/qr', qrCodeRoutes); // Public QR redirect endpoint
 app.use('/api', modelFirstProjectRouter);
 app.use('/api', uploadProcessRouter);

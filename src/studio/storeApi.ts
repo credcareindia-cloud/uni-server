@@ -1,5 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { query } from './db.js'
+import { deleteWorkspaceExtras, actorLabel } from './workspace.js'
+import { appActor, handleWorkspaceRequest } from './workspaceApi.js'
+import { keepDroppedDrawings } from './revisions.js'
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/
 
@@ -96,6 +99,8 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
       return true
     }
 
+    if (await handleWorkspaceRequest(req, res, parts)) return true
+
     const projectId = parts[2]
     if (parts[0] !== 'api' || parts[1] !== 'projects' || !projectId || !ID.test(projectId)) {
       send(res, 404, { error: 'Unknown API path.' })
@@ -103,7 +108,7 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
     }
 
     if (parts.length === 3 && req.method === 'GET') {
-      const result = await query('SELECT id, name, created_at, updated_at, body FROM projects WHERE id = $1', [projectId])
+      const result = await query('SELECT id, name, created_at, updated_at, body, version, changed_by FROM projects WHERE id = $1', [projectId])
       const row = result.rows[0]
       if (!row) {
         send(res, 404, { error: 'Project not found.' })
@@ -115,6 +120,8 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
         name: row.name,
         createdAt: new Date(row.created_at).toISOString(),
         updatedAt: new Date(row.updated_at).toISOString(),
+        version: Number(row.version ?? 0),
+        changedBy: row.changed_by ?? null,
         body: row.body,
         files: files.rows.map((file) => ({ docId: file.doc_id, size: file.size })),
       })
@@ -128,6 +135,7 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
         updatedAt?: string
         body?: unknown
         fileIds?: string[]
+        baseVersion?: number
       }
       if (!payload.name || !payload.body || typeof payload.body !== 'object') {
         send(res, 400, { error: 'Project name and body are required.' })
@@ -135,28 +143,46 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
       }
       const createdAt = payload.createdAt || new Date().toISOString()
       const updatedAt = payload.updatedAt || new Date().toISOString()
-      await query(
-        `INSERT INTO projects (id, name, created_at, updated_at, body) VALUES ($1, $2, $3, $4, $5::jsonb)
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = EXCLUDED.updated_at, body = EXCLUDED.body`,
-        [projectId, payload.name, createdAt, updatedAt, JSON.stringify(payload.body)],
-      )
+      const base = Number.isFinite(payload.baseVersion) ? Number(payload.baseVersion) : null
+      const actor = await appActor(req)
       const listed = Array.isArray((payload.body as { documents?: unknown }).documents)
         ? ((payload.body as { documents: Array<{ id?: string }> }).documents)
             .map((doc) => doc?.id)
             .filter((id): id is string => typeof id === 'string' && ID.test(id))
         : []
       const keep = [...new Set([...(payload.fileIds ?? []).filter((id) => ID.test(id)), ...listed])]
+      await keepDroppedDrawings(projectId, actor, keep)
+      // With a base version the write only lands on the version the tab loaded, so an agent's change is never overwritten.
+      const written = await query(
+        `INSERT INTO projects (id, name, created_at, updated_at, body, version, changed_by) VALUES ($1, $2, $3, $4, $5::jsonb, 1, $7)
+         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = EXCLUDED.updated_at, body = EXCLUDED.body,
+           version = projects.version + 1, changed_by = EXCLUDED.changed_by
+         WHERE $6::bigint IS NULL OR projects.version = $6::bigint
+         RETURNING version`,
+        [projectId, payload.name, createdAt, updatedAt, JSON.stringify(payload.body), base, actorLabel(actor)],
+      )
+      if (!written.rows[0]) {
+        const current = await query('SELECT version, changed_by FROM projects WHERE id = $1', [projectId])
+        send(res, 409, {
+          error: 'This project was changed elsewhere.',
+          version: Number(current.rows[0]?.version ?? 0),
+          changedBy: current.rows[0]?.changed_by ?? null,
+        })
+        return true
+      }
+      const version = Number(written.rows[0].version)
       await query('DELETE FROM project_files WHERE project_id = $1 AND NOT (doc_id = ANY($2::text[]))', [projectId, keep])
       const stored = keep.length
         ? await query('SELECT doc_id FROM project_files WHERE project_id = $1 AND doc_id = ANY($2::text[])', [projectId, keep])
         : { rows: [] as Array<{ doc_id: string }> }
       const have = new Set(stored.rows.map((row) => String(row.doc_id)))
       const missingFileIds = (payload.fileIds ?? []).filter((id) => ID.test(id) && !have.has(id))
-      send(res, 200, { ok: true, missingFileIds })
+      send(res, 200, { ok: true, missingFileIds, version })
       return true
     }
 
     if (parts.length === 3 && req.method === 'DELETE') {
+      await deleteWorkspaceExtras(projectId)
       await query('DELETE FROM foundation_engine WHERE project_id = $1', [projectId])
       await query('DELETE FROM superstructure_engine WHERE project_id = $1', [projectId])
       await query('DELETE FROM architecture_engine WHERE project_id = $1', [projectId])
