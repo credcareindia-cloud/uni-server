@@ -46,6 +46,14 @@ import {
   workingStatus,
   type RevisionReason,
 } from './revisions.js'
+import {
+  SYSTEM_CATALOG,
+  isEstimationSystem,
+  listSystemEstimates,
+  readSystemEstimate,
+  saveSystemEstimate,
+  type SystemInputs,
+} from './systemEstimates.js'
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/
 
@@ -101,6 +109,28 @@ export async function handleWorkspaceRequest(req: IncomingMessage, res: ServerRe
   const sub = parts[3]
   const itemId = parts[4]
   if (itemId && !ID.test(itemId)) return false
+
+  if (sub === 'system-estimates') {
+    if (parts.length === 4 && method === 'GET') {
+      send(res, 200, { systems: SYSTEM_CATALOG, estimates: await listSystemEstimates(projectId) })
+      return true
+    }
+    const system = parts[4]
+    if (parts.length === 5 && system && isEstimationSystem(system)) {
+      if (method === 'GET') {
+        send(res, 200, await readSystemEstimate(projectId, system))
+        return true
+      }
+      if (method === 'PUT') {
+        const body = await readJson<{ inputs?: unknown }>(req)
+        const inputs = body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? body.inputs as SystemInputs : {}
+        send(res, 200, await saveSystemEstimate(projectId, system, inputs, await appActor(req)))
+        return true
+      }
+    }
+    send(res, 400, { error: 'Choose lgs, precast, hybrid or pods.' })
+    return true
+  }
 
   if (sub === 'version' && parts.length === 4 && method === 'GET') {
     const current = await workspaceVersion(projectId)

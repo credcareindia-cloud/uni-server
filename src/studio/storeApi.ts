@@ -3,6 +3,7 @@ import { query } from './db.js'
 import { deleteWorkspaceExtras, actorLabel } from './workspace.js'
 import { appActor, handleWorkspaceRequest } from './workspaceApi.js'
 import { keepDroppedDrawings } from './revisions.js'
+import { SYSTEM_CATALOG, calculateSystemEstimate, isEstimationSystem } from './systemEstimates.js'
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/
 
@@ -36,6 +37,22 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
 
   try {
     const parts = path.split('/').filter(Boolean)
+
+    if (path === '/api/estimation-systems' && req.method === 'GET') {
+      send(res, 200, { systems: SYSTEM_CATALOG })
+      return true
+    }
+
+    if (parts[1] === 'system-estimates' && parts.length === 4 && parts[3] === 'calculate' && req.method === 'POST') {
+      const system = parts[2]
+      if (!isEstimationSystem(system)) {
+        send(res, 400, { error: 'Unknown estimation system.' })
+        return true
+      }
+      const body = JSON.parse((await readBody(req)).toString('utf8') || '{}') as { inputs?: unknown }
+      send(res, 200, calculateSystemEstimate(system, body.inputs && typeof body.inputs === 'object' ? body.inputs as Record<string, unknown> : null))
+      return true
+    }
 
     if (path === '/api/health' && req.method === 'GET') {
       await query('SELECT 1')

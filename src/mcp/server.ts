@@ -48,14 +48,27 @@ import {
   revisionDetail,
   workingStatus,
 } from '../studio/revisions.js'
+import {
+  SYSTEM_CATALOG,
+  isEstimationSystem,
+  readSystemEstimate,
+  saveSystemEstimate,
+  systemEstimateSummaries,
+  type SystemInputs,
+} from '../studio/systemEstimates.js'
 import { mcpUserFrom, type McpUser } from './auth.js'
 import { appUrl } from './config.js'
 import { isPdf, parsePages, pdfPages, searchPages } from './documents.js'
 import { rateProblem, reviewEstimate } from './review.js'
 import { listSources, loadSource, mimeFor, signedFileUrl } from './sources.js'
 
-const INSTRUCTIONS = `UniQube is the system of record for UNIQUBE's light-gauge-steel (LGS) and modular building estimates.
-An estimate is built from four things, in order:
+const INSTRUCTIONS = `UniQube is the system of record for UNIQUBE estimates. There are four estimation systems:
+- LGS buildings: the priced estimate is the drawing studio (take-off, engines, rates, commercials). get_estimate reads those figures. get_system_estimate with system lgs is the factory programme: 30,000 sq ft per day and about 150 walls per shift.
+- Precast buildings: walls, slabs, stairs and cores, with concrete, rebar, crane, transport and factory days at about one villa (450 m²) per day.
+- Selective hybrids: floor area split across a precast shell, LGS infill and any site-built remainder, plus pods and interface connections. Factory days follow the slowest engine.
+- Factory-built pods: bathroom and kitchen pods from the floor schedule, priced for frame, MEP, finishes, fixtures, transport and install. Factory labour uses the assembly crew of 106 people at 30 pods per day, across floor works, assembly and testing, tiling, sanitary and electrical, and dispatch.
+Start with list_estimation_systems, then get_system_estimate. save_system_estimate recalculates the total on the server; send inputs, not a sell price.
+An LGS drawing estimate is built from four things, in order:
 1. Client inputs: drawings, specifications, the quote request and answers to questions.
 2. Engineering decisions by the UNIQUBE team in the engines (sub structure, super structure, architecture, MEP), which an engineer approves.
 3. Measured quantities from the drawings, priced from the rate library.
@@ -63,7 +76,7 @@ An estimate is built from four things, in order:
 The app calculates the estimate; you read the published figures with get_estimate. You cannot run the engines.
 
 How to work:
-- Start with list_projects, then get_project. Read pinned memory before advising: it holds decisions the team already made.
+- Start with list_projects, then get_project. For precast, hybrid or pods, read get_system_estimate before advising on price. Read pinned memory before advising: it holds decisions the team already made.
 - Cite sources: document id and page for anything read from a drawing, supplier and date for any price.
 - Use review_estimate to find gaps before an offer: unpriced or unconfirmed lines, stale rates, missing inputs, red flags, benchmarks out of range.
 - Record anything the next person must know with remember (facts, decisions, assumptions, risks, client inputs). Ask the team with ask_team when only they can decide.
@@ -254,6 +267,7 @@ export function createMcpServer(): McpServer {
           )
         : { rows: [] as Body[] }
       const byId = new Map<string, Body>(est.rows.map((r: Body) => [String(r.id), r] as [string, Body]))
+      const systemById = await systemEstimateSummaries(ids)
       return {
         projects: projects
           .map((p) => {
@@ -265,6 +279,7 @@ export function createMcpServer(): McpServer {
             stage: p.stage,
             status: p.status,
             buildSystem: p.buildSystem,
+            systemEstimates: systemById.get(workspaceId(p.id)) ?? [],
             client: e?.client || null,
             estimateStarted: Boolean(e),
             sellTotal: e?.sell ? Number(e.sell) : null,
@@ -310,6 +325,13 @@ export function createMcpServer(): McpServer {
         stage: project.stage,
         status: project.status,
         buildSystem: project.buildSystem,
+        systemEstimates: (await systemEstimateSummaries([ws])).get(ws) ?? [],
+        estimationUrls: {
+          lgs: `${appUrl()}/projects/${project.id}/estimate`,
+          precast: `${appUrl()}/projects/${project.id}/estimate/precast`,
+          hybrid: `${appUrl()}/projects/${project.id}/estimate/hybrid`,
+          pods: `${appUrl()}/projects/${project.id}/estimate/pods`,
+        },
         description: project.description,
         team: members.map((m) => ({ name: m.user.name || m.user.email, role: m.role })),
         quoteRequest: quote ? { from: quote.name, email: quote.email, projectName: quote.projectName, note: quote.note, source: quote.source, status: quote.status, receivedAt: quote.createdAt.toISOString() } : null,
@@ -1227,6 +1249,54 @@ export function createMcpServer(): McpServer {
     async (args, user) => {
       const { ws } = await openProject(user, args.projectId, 'edit')
       return restoreRevision(ws, actorOf(user), args.revisionId)
+    },
+  )
+
+  tool(
+    'list_estimation_systems',
+    {
+      title: 'List estimation systems',
+      description: 'The four UniQube estimation systems, what each one prices, and the factory capacity used in the programme.',
+      input: {},
+      annotations: readOnly,
+    },
+    async () => ({ systems: SYSTEM_CATALOG }),
+  )
+
+  tool(
+    'get_system_estimate',
+    {
+      title: 'Get a system estimate',
+      description: 'Read the saved precast, hybrid, pod or LGS-programme estimate for a project. Unsaved projects return the default inputs and the calculated total. A pod estimate includes the floor schedule and the assembly-phase manpower. The priced LGS drawing estimate is still get_estimate.',
+      input: {
+        projectId,
+        system: z.enum(['lgs', 'precast', 'hybrid', 'pods']),
+      },
+      annotations: readOnly,
+    },
+    async (args, user) => {
+      const { ws } = await openProject(user, args.projectId, 'view')
+      if (!isEstimationSystem(args.system)) throw new ToolError('Choose lgs, precast, hybrid or pods.')
+      return readSystemEstimate(ws, args.system)
+    },
+  )
+
+  tool(
+    'save_system_estimate',
+    {
+      title: 'Save a system estimate',
+      description: 'Save inputs for a precast, hybrid, pod or LGS-programme estimate. UniQube recalculates quantities, factory days and the sell total. Do not send a sell price. This does not replace the LGS drawing-studio estimate.',
+      input: {
+        projectId,
+        system: z.enum(['lgs', 'precast', 'hybrid', 'pods']),
+        inputs: z.record(z.any()).describe('System inputs. Omitted fields keep the UniQube defaults. Pod estimates send a pods array of bathroom and kitchen rows, plus crewSize, shiftHours and podsPerDay. The assembly plan target is 30 pods per day with 106 people.'),
+      },
+      annotations: writes,
+    },
+    async (args, user) => {
+      const { ws } = await openProject(user, args.projectId, 'edit')
+      if (!isEstimationSystem(args.system)) throw new ToolError('Choose lgs, precast, hybrid or pods.')
+      return saveSystemEstimate(ws, args.system, args.inputs as SystemInputs, actorOf(user))
     },
   )
 

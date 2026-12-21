@@ -234,6 +234,15 @@ CREATE TABLE IF NOT EXISTS estimation.revision_files (
 );
 ALTER TABLE estimation.projects ADD COLUMN IF NOT EXISTS base_revision_id text;
 ALTER TABLE estimation.offers ADD COLUMN IF NOT EXISTS revision_id text;
+CREATE TABLE IF NOT EXISTS estimation.system_estimates (
+  project_id text NOT NULL,
+  system text NOT NULL,
+  inputs jsonb NOT NULL,
+  result jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  changed_by text,
+  PRIMARY KEY (project_id, system)
+);
 `
 
 export function ensureSchema() {
