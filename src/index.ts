@@ -33,6 +33,7 @@ import estimateRoutes from './routes/estimates.js';
 import quoteRoutes from './routes/quotes.js';
 import { revitPublishRouter } from './routes/revit-publish.js';
 import aiAccessRoutes from './routes/ai-access.js';
+import { createStationShareApi, createStationSharePage, postgresShareStore } from './routes/station-share.js';
 import { createMcpRouter } from './mcp/router.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { logger } from './utils/logger.js';
@@ -172,6 +173,9 @@ app.use('/api', multiFileUploadRouter);
 // app.use('/api', metadataUpdateRouter);
 app.use('/api', modelDownloadRouter);
 app.use('/api/revit', revitPublishRouter);
+const stationShares = postgresShareStore();
+app.use('/api/station-share', createStationShareApi(stationShares));
+app.use('/s', createStationSharePage(stationShares)); // Public, temporary assembly-station links
 
 // 404 handler
 app.use('*', (req, res) => {
