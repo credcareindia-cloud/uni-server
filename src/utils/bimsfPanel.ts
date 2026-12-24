@@ -87,6 +87,12 @@ export function isRealBimsfMark(raw: string | null | undefined): boolean {
   return canonicalBimsfMark(raw) !== null;
 }
 
+/** Fasteners stay selectable in the viewer, but they are not install panels. */
+export function isConnectorMark(raw: string | null | undefined): boolean {
+  const name = normalizeBimsf(raw || "");
+  return /^anchor\s*bolts?$/i.test(name) || /^connectors?$/i.test(name);
+}
+
 export function revitIdFromPanelName(name?: string | null, tag?: string | null): string | null {
   if (tag && /^\d+$/.test(tag)) return tag;
   const fromName = String(name || '').match(/:(\d+)\s*$/)?.[1];
@@ -227,7 +233,7 @@ export function collectBimsfSets(
   const sets = new Map<string, { mark: string; groupIds: Set<string>; statusIds: Set<string> }>();
   for (const row of rows) {
     const mark = resolveBimsfMark(row, lookups);
-    if (!mark) continue;
+    if (!mark || isConnectorMark(mark)) continue;
     const key = mark.toLowerCase();
     let entry = sets.get(key);
     if (!entry) {
@@ -247,7 +253,7 @@ export function groupRowsByBimsf<T extends { id: string }>(
   const groups = new Map<string, T & { panelMark: string; memberIds: string[]; memberCount: number }>();
   for (const row of rows) {
     const mark = markOf(row);
-    if (!mark) continue;
+    if (!mark || isConnectorMark(mark)) continue;
     const key = mark.toLowerCase();
     const existing = groups.get(key);
     if (existing) {
