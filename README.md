@@ -166,6 +166,8 @@ redis-cli monitor
 
 ## 🚀 Production Deployment
 
+Pushes to main trigger the Backend CI/CD workflow. It builds and pushes an image, then updates ECS when ECS_CLUSTER and ECS_SERVICE are configured.
+
 ### AWS Migration
 1. **Database**: PostgreSQL → RDS Postgres
 2. **Storage**: MinIO → S3
