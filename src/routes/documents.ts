@@ -20,7 +20,7 @@ const CATEGORY_RULES: Record<DocumentCategory, { extensions: Set<string>; mimePr
     extensions: new Set([
       'pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif',
       'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-      'dwg', 'dxf', 'dwf', 'skp', 'rvt',
+      'dwg', 'dxf', 'dwf', 'skp', 'rvt', 'ifc',
       'zip', 'txt', 'csv',
     ]),
     mimePrefixes: [

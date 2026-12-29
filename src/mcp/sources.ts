@@ -15,6 +15,9 @@ import { query } from '../studio/db.js'
 import { listAttachments, readAttachment, type Body } from '../studio/workspace.js'
 import { readKeptDrawing } from '../studio/revisions.js'
 import { publicApiUrl } from './config.js'
+import { drawingNameKey } from './documentIds.js'
+
+export { drawingNameKey, mapAttachmentToListedId } from './documentIds.js'
 
 export interface SourceFile {
   id: string
@@ -103,16 +106,69 @@ export interface LoadedFile {
   bytes: Buffer
 }
 
+function pdfName(name: string): string {
+  return name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf`
+}
+
+function sameFileName(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = drawingNameKey(a)
+  return Boolean(left && left === drawingNameKey(b))
+}
+
+/**
+ * Studio chat can attach a drawing before its bytes are stored in estimation.project_files.
+ * Recover the same project's already-stored PDF by filename, or the only stored drawing PDF.
+ */
+async function loadStoredDrawingPdf(projectId: number, nameHint: string | null): Promise<LoadedFile | null> {
+  const [documents, quotes] = await Promise.all([
+    prisma.projectDocument.findMany({ where: { projectId }, orderBy: { createdAt: 'desc' } }),
+    prisma.quoteRequest.findMany({ where: { projectId, drawingKey: { not: null } }, orderBy: { createdAt: 'desc' } }),
+  ])
+  const pdfDocs = documents.filter((doc) => doc.mimeType === 'application/pdf' || /\.pdf$/i.test(doc.originalFilename || doc.name))
+  const pdfQuotes = quotes.filter((quote) => quote.drawingKey?.startsWith('quotes/') && /\.pdf$/i.test(quote.drawingName || 'drawing.pdf'))
+
+  const namedDoc = nameHint
+    ? pdfDocs.find((doc) => sameFileName(doc.originalFilename, nameHint) || sameFileName(doc.name, nameHint))
+    : null
+  if (namedDoc) {
+    return { name: namedDoc.originalFilename || namedDoc.name, mimeType: namedDoc.mimeType || 'application/pdf', bytes: await storageService.downloadFile(namedDoc.storageKey) }
+  }
+  const namedQuote = nameHint
+    ? pdfQuotes.find((quote) => sameFileName(quote.drawingName, nameHint))
+    : null
+  if (namedQuote?.drawingKey) {
+    const name = namedQuote.drawingName || 'drawing.pdf'
+    return { name, mimeType: mimeFor(name, 'application/pdf'), bytes: await storageService.downloadFile(namedQuote.drawingKey) }
+  }
+
+  const uniqueNames = new Set(
+    [...pdfDocs.map((doc) => drawingNameKey(doc.originalFilename || doc.name)), ...pdfQuotes.map((quote) => drawingNameKey(quote.drawingName || 'drawing.pdf'))],
+  )
+  if (uniqueNames.size !== 1) return null
+  if (pdfDocs[0]) {
+    return { name: pdfDocs[0].originalFilename || pdfDocs[0].name, mimeType: pdfDocs[0].mimeType || 'application/pdf', bytes: await storageService.downloadFile(pdfDocs[0].storageKey) }
+  }
+  const quote = pdfQuotes[0]
+  if (!quote?.drawingKey) return null
+  const name = quote.drawingName || 'drawing.pdf'
+  return { name, mimeType: mimeFor(name, 'application/pdf'), bytes: await storageService.downloadFile(quote.drawingKey) }
+}
+
 /** Bytes of one file. Returns null when the id is not part of this project. */
 export async function loadSource(projectId: number, workspaceId: string, body: Body | null, ref: string): Promise<LoadedFile | null> {
-  const [kind, id] = [ref.slice(0, ref.indexOf(':')), ref.slice(ref.indexOf(':') + 1)]
+  const sep = ref.indexOf(':')
+  const kind = sep === -1 ? 'doc' : ref.slice(0, sep)
+  const id = sep === -1 ? ref : ref.slice(sep + 1)
   if (!id) return null
   if (kind === 'doc') {
     const result = await query('SELECT bytes FROM estimation.project_files WHERE project_id = $1 AND doc_id = $2', [workspaceId, id])
-    if (!result.rows[0]) return null
     const doc = (body?.documents ?? []).find((d: Body) => String(d.id) === id)
-    const name = String(doc?.sourceName || doc?.name || `${id}.pdf`)
-    return { name: name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf`, mimeType: 'application/pdf', bytes: result.rows[0].bytes as Buffer }
+    const name = String(doc?.sourceName || doc?.name || '')
+    if (result.rows[0]) {
+      const fileName = name || `${id}.pdf`
+      return { name: pdfName(fileName), mimeType: 'application/pdf', bytes: result.rows[0].bytes as Buffer }
+    }
+    return loadStoredDrawingPdf(projectId, name || null)
   }
   if (kind === 'rev') {
     const kept = await readKeptDrawing(workspaceId, id)

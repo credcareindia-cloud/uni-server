@@ -139,7 +139,7 @@ function summarize(body: Body, engines: Engines, estimateData: Body | null, curr
     client: body?.projectContext?.client || null,
     lines: lines.length,
     unconfirmedLines: lines.filter((line) => !line.confirmed).length,
-    unpricedLines: lines.filter((line) => !(Number(line.unitPrice) > 0)).length,
+    unpricedLines: lines.filter((line) => !(Boolean(line.zeroRated) && Number(line.unitPrice) === 0) && !(Number(line.unitPrice) > 0)).length,
     measurements: Array.isArray(body?.measurements) ? body.measurements.length : 0,
     documents: docsOf(body).map((doc) => ({ id: String(doc.id), name: docName(doc), category: doc.category ?? null, pages: doc.analysis?.pageCount ?? null })),
     engines: Object.fromEntries(

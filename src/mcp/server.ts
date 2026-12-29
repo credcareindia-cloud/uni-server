@@ -30,6 +30,7 @@ import {
   readSnapshot,
   readWorkspace,
   snapshotStaleness,
+  workspaceVersion,
   updateMemory,
   updateOffer,
   workspaceId,
@@ -56,36 +57,41 @@ import {
   systemEstimateSummaries,
   type SystemInputs,
 } from '../studio/systemEstimates.js'
+import { DryCostError, dryCostTotals, readDryCost, removeDryCostRow, rowAmount, setDryCostRows, type DryCostInput } from '../studio/dryCostSheet.js'
+import { duplicateGroups, findSameLine, normalUnit } from '../studio/lineMatch.js'
 import { mcpUserFrom, type McpUser } from './auth.js'
 import { appUrl } from './config.js'
-import { isPdf, parsePages, pdfPages, searchPages } from './documents.js'
+import { isPdf, parsePages, pdfPageImage, PAGE_AREAS, pdfPages, searchPages } from './documents.js'
 import { rateProblem, reviewEstimate } from './review.js'
 import { listSources, loadSource, mimeFor, signedFileUrl } from './sources.js'
 
 const INSTRUCTIONS = `UniQube is the system of record for UNIQUBE estimates. There are four estimation systems:
-- LGS buildings: the priced estimate is the drawing studio (take-off, engines, rates, commercials). get_estimate reads those figures. get_system_estimate with system lgs is the factory programme: 30,000 sq ft per day and about 150 walls per shift.
+- LGS buildings: the priced estimate is the drawing studio (take-off, engines, rates, commercials). get_estimate reads those figures. The factory programme sits in the same LGS studio as a preliminary page. get_system_estimate with system lgs reads that programme only: 30,000 sq ft per day and about 150 walls per shift. Do not treat its total as the drawing selling price.
 - Precast buildings: walls, slabs, stairs and cores, with concrete, rebar, crane, transport and factory days at about one villa (450 m²) per day.
 - Selective hybrids: floor area split across a precast shell, LGS infill and any site-built remainder, plus pods and interface connections. Factory days follow the slowest engine.
 - Factory-built pods: bathroom and kitchen pods from the floor schedule, priced for frame, MEP, finishes, fixtures, transport and install. Factory labour uses the assembly crew of 106 people at 30 pods per day, across floor works, assembly and testing, tiling, sanitary and electrical, and dispatch.
 Start with list_estimation_systems, then get_system_estimate. save_system_estimate recalculates the total on the server; send inputs, not a sell price.
 An LGS drawing estimate is built from four things, in order:
 1. Client inputs: drawings, specifications, the quote request and answers to questions.
-2. Engineering decisions by the UNIQUBE team in the engines (sub structure, super structure, architecture, MEP), which an engineer approves.
-3. Measured quantities from the drawings, priced from the rate library.
+2. Quantities the app measures from the floor plan for sub structure, super structure, architecture and MEP. It does this by itself when a plan is added, and the team can change any value. There is no approval step.
+3. Those quantities, plus any lines added by hand, priced from the rate library. get_estimate gives the bill totals by section; pass include: ['bill'] for every line. Rates whose source is a UAE market figure still need confirming by UNIQUBE. Foundations, finishes and MEP count in the offer only when the team switches them on.
 4. UNIQUBE commercials (overhead, margin, finance, contingency, design, commission) applied on top.
-The app calculates the estimate; you read the published figures with get_estimate. You cannot run the engines.
+The app calculates the estimate; you read the published figures with get_estimate. You cannot run the engines. When rerunNeeded is true, values changed after the last run, so tell the user to press Rerun in UniQube. Beam, cable, pipe and AC sizes are for pricing, not an engineering design.
 
 How to work:
 - Start with list_projects, then get_project. For precast, hybrid or pods, read get_system_estimate before advising on price. Read pinned memory before advising: it holds decisions the team already made.
 - Cite sources: document id and page for anything read from a drawing, supplier and date for any price.
 - Use review_estimate to find gaps before an offer: unpriced or unconfirmed lines, stale rates, missing inputs, red flags, benchmarks out of range.
 - Record anything the next person must know with remember (facts, decisions, assumptions, risks, client inputs). Ask the team with ask_team when only they can decide.
+- Never bill the same item twice. Read the lines already there before adding; upsert_line_item refuses a line that matches an existing one and gives you its id so you can change it. find_duplicate_lines lists repeats already in the bill.
+- Dry cost is the direct material and labour cost behind the bill. Its quantities follow the bill and the engines, so you fill rates, crews and missing rows with set_dry_cost_rows, not quantities that come from elsewhere.
+- Drawings carry meaning the text layer does not (plans, symbols, scanned sheets). Use view_document_page to look at a page.
 - Store supplier quotes, calculations or correspondence you produce with upload_file and say what they are in remarks.
 - Estimates are versioned like git. The live estimate is the working copy; revisions (R0, R1 …) are frozen copies with their drawings, rates, engine results and totals. Use list_revisions and compare_revisions to explain what changed between issues of the drawings or offers; drawings from older revisions open with read_document using their rev: id. Save a revision with save_revision when the user finishes a round of changes. restore_revision keeps unsaved work as a revision first, but confirm with the user before restoring.
 - Your changes are proposals. Prices you set are "listed" until a person verifies them; lines you add stay unconfirmed until a person confirms them; offers you write are drafts until a person issues them in UniQube.
 - Every change is recorded with the user's name and your client name. Confirm with the user before bulk changes.`
 
-class ToolError extends Error {}
+export class ToolError extends Error {}
 
 type Access = { project: { id: number; name: string; status: string; stage: string; buildSystem: string; description: string | null; metadata: unknown; createdAt: Date; updatedAt: Date }; ws: string }
 
@@ -99,7 +105,7 @@ function accessWhere(user: McpUser): Body {
   return where
 }
 
-async function openProject(user: McpUser, projectId: number, need: 'view' | 'edit'): Promise<Access> {
+export async function openProject(user: McpUser, projectId: number, need: 'view' | 'edit'): Promise<Access> {
   const permission = need === 'edit' ? 'estimate.edit' : 'estimate.view'
   if (!user.permissions.includes(permission)) throw new ToolError(`Your UniQube account does not have "${need === 'edit' ? 'Edit' : 'View'} estimates" permission.`)
   const project = await prisma.project.findFirst({
@@ -170,10 +176,23 @@ function priceView(row: Body, today = new Date()) {
     variant: row.variantLabel,
     unit: row.unit,
     unitPrice: row.unitPrice,
+    zeroRated: Boolean(row.zeroRated),
+    rateKind: row.zeroRated && Number(row.unitPrice) === 0 ? 'free' : Number(row.unitPrice) > 0 ? 'priced' : 'unpriced',
     currency: row.currency || 'AED',
     materialCost: row.materialCost ?? null,
     fabCost: row.fabCost ?? null,
     installCost: row.installCost ?? null,
+    labourCost: row.labourCost ?? null,
+    procurementAllowance: row.procurementAllowance ?? null,
+    specification: row.specification ?? null,
+    supplier: row.supplier ?? null,
+    validUntil: row.validUntil ?? null,
+    qtyMin: row.qtyMin ?? null,
+    qtyMax: row.qtyMax ?? null,
+    taxBasis: row.taxBasis ?? null,
+    deliveryBasis: row.deliveryBasis ?? null,
+    scopeBasis: row.scopeBasis ?? null,
+    version: row.version ?? 1,
     status: row.status ?? 'listed',
     rateDate: row.rateDate ?? null,
     rateSource: row.rateSource ?? null,
@@ -181,6 +200,48 @@ function priceView(row: Body, today = new Date()) {
     issue: problem,
     notes: row.notes || '',
   }
+}
+
+/** The MEP state without its drawing coordinates: thousands of points that say nothing in text. */
+function mepWithoutDrawing(state: Body): Body {
+  const { marks, routes, ...inputs } = (state.inputs ?? {}) as Body
+  const runs = new Map<string, { sheet: string; kind: string; size: string; wire?: string; runs: number; metresOnPlan: number; metresUpAndDown: number }>()
+  for (const route of Array.isArray(routes) ? (routes as Body[]) : []) {
+    const key = [route.drawingId, route.kind, route.size, route.wire].join('|')
+    const row = runs.get(key) ?? { sheet: String(route.drawingId ?? ''), kind: String(route.kind ?? ''), size: String(route.size ?? ''), ...(route.wire ? { wire: `${route.wire} mm²` } : {}), runs: 0, metresOnPlan: 0, metresUpAndDown: 0 }
+    row.runs += 1
+    row.metresOnPlan += Number(route.lengthM) || 0
+    row.metresUpAndDown += Number(route.dropM) || 0
+    runs.set(key, row)
+  }
+  return {
+    ...state,
+    inputs: { ...inputs, symbolsOnPlan: Array.isArray(marks) ? marks.length : 0, runsOnPlan: [...runs.values()].map((row) => ({ ...row, metresOnPlan: round(row.metresOnPlan), metresUpAndDown: round(row.metresUpAndDown) })) },
+  }
+}
+
+/** Direct cost of the measured bill, before markups. A line replaced by an added line is not counted twice. */
+function billSummary(bill: unknown) {
+  if (!Array.isArray(bill) || !bill.length) return null
+  const lines = (bill as Body[]).filter((line) => line.leftOut !== 'takeoff')
+  const sum = (rows: Body[]) => round(rows.reduce((total, line) => total + (Number(line.amount) || 0), 0))
+  return {
+    wholeBuilding: sum(lines),
+    inThisOffer: sum(lines.filter((line) => line.inOffer)),
+    sections: [...new Set(lines.map((line) => String(line.section)))].map((section) => {
+      const rows = lines.filter((line) => line.section === section)
+      return { section, wholeBuilding: sum(rows), inThisOffer: sum(rows.filter((line) => line.inOffer)), lines: rows.length, unpriced: rows.filter((line) => line.rate == null).length }
+    }),
+  }
+}
+
+function billLines(bill: unknown) {
+  if (!Array.isArray(bill)) return []
+  return (bill as Body[]).map((line) => ({
+    section: line.section, group: line.group, code: line.code, description: line.description, unit: line.unit,
+    qty: round(line.qty), wastePct: line.waste, rate: line.rate, amount: round(line.amount), rateId: line.rowId ?? line.commercial ?? null,
+    inOffer: Boolean(line.inOffer), ...(line.leftOut ? { leftOut: line.leftOut } : {}), note: line.note,
+  }))
 }
 
 async function engineSummary(ws: string, engine: EngineName) {
@@ -194,8 +255,6 @@ async function engineSummary(ws: string, engine: EngineName) {
     ran: Boolean(result),
     ranAt: result?.ranAt ?? null,
     savedAt: updatedAt,
-    approvedBy: state.overrides?.approvedBy ?? null,
-    approvedAt: state.overrides?.approvedAt ?? null,
     redFlags: red,
     otherFlags: flags.length - red,
     blocked: Boolean(result?.blocked),
@@ -220,7 +279,7 @@ export function createMcpServer(): McpServer {
           const out = await run(args, mcpUserFrom(extra.authInfo))
           return out && typeof out === 'object' && 'content' in (out as Body) ? (out as CallToolResult) : ok(out)
         } catch (error) {
-          const message = error instanceof ToolError || error instanceof RevisionError ? error.message : `UniQube could not do that: ${error instanceof Error ? error.message : String(error)}`
+          const message = error instanceof ToolError || error instanceof RevisionError || error instanceof DryCostError ? error.message : `UniQube could not do that: ${error instanceof Error ? error.message : String(error)}`
           return { isError: true, content: [{ type: 'text', text: message }] }
         }
       },
@@ -366,7 +425,7 @@ export function createMcpServer(): McpServer {
               stale: await snapshotStaleness(ws, snapshot, row?.version ?? 0),
             }
           : null,
-        bill: { lines: lines.length, unconfirmed: lines.filter((l) => !l.confirmed).length, unpriced: lines.filter((l) => Number(l.quantity) > 0 && !(Number(l.unitPrice) > 0)).length },
+        bill: { lines: lines.length, unconfirmed: lines.filter((l) => !l.confirmed).length, unpriced: lines.filter((l) => Number(l.quantity) > 0 && !(Boolean(l.zeroRated) && Number(l.unitPrice) === 0) && !(Number(l.unitPrice) > 0)).length },
         pinnedMemory: memory.filter((m) => m.pinned || m.importance === 'critical').map((m) => ({ id: m.id, kind: m.kind, title: m.title, body: m.body, importance: m.importance })),
         openQuestions: memory.filter((m) => m.kind === 'question' && m.status === 'open').map((m) => ({ id: m.id, title: m.title, importance: m.importance, askedBy: m.author })),
         memoryCount: memory.length,
@@ -384,7 +443,7 @@ export function createMcpServer(): McpServer {
       description: 'The estimate as UniQube last calculated it: totals, cost by system, allowances, mark-up stack, floor areas, benchmark checks, warnings and whether the offer can go. Says when the figures are out of date.',
       input: {
         projectId,
-        include: z.array(z.enum(['cbd', 'qto'])).optional().describe('Add the detailed cost breakdown (cbd) or quantity take-off (qto). Large.'),
+        include: z.array(z.enum(['bill', 'cbd', 'qto'])).optional().describe('Add every measured bill line with quantity, rate and amount (bill), the detailed cost breakdown (cbd) or the quantity take-off (qto). Large.'),
       },
       annotations: readOnly,
     },
@@ -417,7 +476,10 @@ export function createMcpServer(): McpServer {
         lineCount: e.lineCount,
         unconfirmedCount: e.unconfirmedCount,
         offerGate: snapshot.data.gate ?? null,
+        measuredBill: billSummary(e.bill),
+        rerunNeeded: Boolean(row?.body.projectContext?.rerun || snapshot.data.rerunNeeded),
       }
+      if (args.include?.includes('bill')) out.bill = billLines(e.bill)
       if (args.include?.includes('cbd')) out.cbd = e.cbd
       if (args.include?.includes('qto')) out.qto = e.qto
       return out
@@ -428,7 +490,7 @@ export function createMcpServer(): McpServer {
     'get_engine_results',
     {
       title: 'Get engine results',
-      description: 'Inputs, overrides, approval, flags and quantities from one engineering engine. Engines are run and approved by the team in UniQube.',
+      description: 'Inputs, changes by the team, flags and quantities from one engine. The app runs all engines by itself when a plan is added; after a change the team presses Rerun. MEP also lists every conduit, cable, pipe and duct type with its runs and metres, and each circuit and AC unit.',
       input: {
         projectId,
         engine: z.enum(['foundation', 'superstructure', 'architecture', 'mep', 'dry_cost']).describe('foundation = sub structure, superstructure = LGS/HRS frame, dry_cost = installation labour'),
@@ -440,7 +502,9 @@ export function createMcpServer(): McpServer {
       const { ws } = await openProject(user, args.projectId, 'view')
       const { state, updatedAt } = await readEngine(ws, args.engine as keyof typeof ENGINES)
       if (!state) return { engine: args.engine, ran: false, note: 'This engine has not been opened for this project.' }
-      return ok(clip({ engine: args.engine, savedAt: updatedAt, ...state }, args.maxChars))
+      // Quantities first, so a long reply is cut in the inputs and not in the figures.
+      const { result, ...inputs } = args.engine === 'mep' ? mepWithoutDrawing(state) : state
+      return ok(clip({ engine: args.engine, savedAt: updatedAt, result: result ?? null, ...inputs }, args.maxChars))
     },
   )
 
@@ -451,7 +515,7 @@ export function createMcpServer(): McpServer {
       description: 'Measured and priced bill lines (the take-off). Filter to find unpriced, unconfirmed or agent-added lines.',
       input: {
         projectId,
-        search: z.string().optional().describe('Matches tag, type, system, element or notes'),
+        search: z.string().optional().describe('Words from the tag, type, system, element or notes. Lines with every word, or with any of them when none has all'),
         filter: z.enum(['all', 'unconfirmed', 'unpriced', 'from_agents']).default('all'),
         floor: z.number().int().optional(),
         limit: z.number().int().min(1).max(500).default(200),
@@ -464,12 +528,15 @@ export function createMcpServer(): McpServer {
       const row = await readWorkspace(ws)
       let lines: Body[] = Array.isArray(row?.body.lines) ? row!.body.lines : []
       if (args.filter === 'unconfirmed') lines = lines.filter((l) => !l.confirmed)
-      if (args.filter === 'unpriced') lines = lines.filter((l) => Number(l.quantity) > 0 && !(Number(l.unitPrice) > 0))
+      if (args.filter === 'unpriced') lines = lines.filter((l) => Number(l.quantity) > 0 && !(Boolean(l.zeroRated) && Number(l.unitPrice) === 0) && !(Number(l.unitPrice) > 0))
       if (args.filter === 'from_agents') lines = lines.filter((l) => l.source === 'ai')
       if (args.floor != null) lines = lines.filter((l) => l.floor === args.floor)
       if (args.search?.trim()) {
-        const q = args.search.toLowerCase()
-        lines = lines.filter((l) => `${l.tag} ${l.type} ${l.system} ${l.element ?? ''} ${l.notes}`.toLowerCase().includes(q))
+        // Every word first. If no line has them all ("D03 D05"), lines with any of them.
+        const terms = args.search.toLowerCase().split(/[\s,;]+/).filter(Boolean)
+        const has = (l: Body, term: string) => `${l.tag} ${l.type} ${l.system} ${l.element ?? ''} ${l.notes}`.toLowerCase().includes(term)
+        const all = lines.filter((l) => terms.every((term) => has(l, term)))
+        lines = all.length ? all : lines.filter((l) => terms.some((term) => has(l, term)))
       }
       return { total: lines.length, offset: args.offset, lines: lines.slice(args.offset, args.offset + args.limit).map(lineView) }
     },
@@ -528,6 +595,36 @@ export function createMcpServer(): McpServer {
         return { content: [{ type: 'text', text: JSON.stringify({ name: file.name, download: link }) }, { type: 'image', data: file.bytes.toString('base64'), mimeType: file.mimeType }] }
       }
       return { name: file.name, mimeType: file.mimeType, size: file.bytes.length, note: 'This file type has no readable text here. Open the download link.', download: link }
+    },
+  )
+
+  tool(
+    'view_document_page',
+    {
+      title: 'Look at a drawing page',
+      description: 'A picture of one PDF page or image file, to read plans, symbols, schedules drawn as lines, and scanned sheets. Use read_document first when the text layer is enough. Before you quote a size or quantity in small print, look again with area set to the part of the sheet it is on.',
+      input: {
+        projectId,
+        documentId: z.string().describe('Id from list_documents'),
+        page: z.number().int().positive().default(1),
+        area: z.enum(PAGE_AREAS).default('full').describe('Zoom into one part of a PDF page to read small text'),
+        maxPx: z.number().int().min(600).max(2400).default(1600).describe('Longest side in pixels'),
+      },
+      annotations: readOnly,
+    },
+    async (args, user) => {
+      const { project, ws } = await openProject(user, args.projectId, 'view')
+      const row = await readWorkspace(ws)
+      const file = await loadSource(project.id, ws, row?.body ?? null, args.documentId)
+      if (!file) throw new ToolError(`No document ${args.documentId} in this project. Use list_documents.`)
+      if (isPdf(file.bytes, file.mimeType)) {
+        const { png, pageCount } = await pdfPageImage(file.bytes, args.page, args.maxPx, args.area)
+        return { content: [{ type: 'text', text: JSON.stringify({ name: file.name, documentId: args.documentId, page: args.page, area: args.area, pageCount }) }, { type: 'image', data: png.toString('base64'), mimeType: 'image/png' }] }
+      }
+      if (/^image\/(png|jpeg|webp|gif)$/.test(file.mimeType) && file.bytes.length <= 8 * 1024 * 1024) {
+        return { content: [{ type: 'text', text: JSON.stringify({ name: file.name, documentId: args.documentId }) }, { type: 'image', data: file.bytes.toString('base64'), mimeType: file.mimeType }] }
+      }
+      throw new ToolError(`${file.name} is ${file.mimeType}, which cannot be shown as a picture.`)
     },
   )
 
@@ -777,7 +874,7 @@ export function createMcpServer(): McpServer {
             trailerPerContainer: z.number().min(0),
             prelimsPct: z.number().min(0).max(100),
             prelimsLumpSum: z.number().min(0),
-            includeSteelAllowance: z.boolean(),
+            includeSteelAllowance: z.boolean().describe('Price steel from a kg/m² ratio before a plan is measured. Measured steel is always in the price.'),
             includeInstallation: z.boolean(),
             includeLogistics: z.boolean(),
             includePrelims: z.boolean(),
@@ -814,7 +911,15 @@ export function createMcpServer(): McpServer {
         scope: z.enum(['project', 'library', 'both']),
         projectId: projectId.optional().describe('Required for project or both'),
         rowId: z.string().optional().describe('Existing row id from search_prices'),
-        unitPrice: z.number().positive().describe('Direct rate per unit before mark-ups'),
+        unitPrice: z.number().min(0).describe('Direct rate per unit before mark-ups. 0 is unpriced unless zeroRated is true.'),
+        zeroRated: z.boolean().optional().describe('True when 0 means free of charge, not unpriced'),
+        specification: z.string().optional(),
+        validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        taxBasis: z.string().optional(),
+        deliveryBasis: z.string().optional(),
+        scopeBasis: z.string().optional(),
+        qtyMin: z.number().optional(),
+        qtyMax: z.number().optional(),
         currency: z.string().default('AED'),
         unit: z.string().optional().describe('Required for a new row, e.g. m2, m, kg, nr, ls'),
         materialCost: z.number().min(0).optional(),
@@ -833,9 +938,10 @@ export function createMcpServer(): McpServer {
     async (args, user) => {
       if (!user.permissions.includes('estimate.edit')) throw new ToolError('Your UniQube account does not have "Edit estimates" permission.')
       const split = [args.materialCost, args.fabCost, args.installCost]
+      if (args.unitPrice === 0 && !args.zeroRated) throw new ToolError('A zero rate is unpriced unless zeroRated is true.')
       if (split.some((v) => v != null)) {
         const sum = split.reduce((s: number, v) => s + (v ?? 0), 0)
-        if (Math.abs(sum - args.unitPrice) > 0.01 * args.unitPrice) throw new ToolError(`materialCost + fabCost + installCost (${sum}) must equal unitPrice (${args.unitPrice}).`)
+        if (args.unitPrice > 0 && Math.abs(sum - args.unitPrice) > 0.01 * args.unitPrice) throw new ToolError(`materialCost + fabCost + installCost (${sum}) must equal unitPrice (${args.unitPrice}).`)
       }
       const fields: Body = {
         unitPrice: args.unitPrice,
@@ -848,6 +954,14 @@ export function createMcpServer(): McpServer {
         ...(args.fabCost != null ? { fabCost: args.fabCost } : {}),
         ...(args.installCost != null ? { installCost: args.installCost } : {}),
         ...(args.notes != null ? { notes: args.notes } : {}),
+        ...(args.zeroRated != null ? { zeroRated: args.zeroRated } : {}),
+        ...(args.specification != null ? { specification: args.specification } : {}),
+        ...(args.validUntil != null ? { validUntil: args.validUntil } : {}),
+        ...(args.taxBasis != null ? { taxBasis: args.taxBasis } : {}),
+        ...(args.deliveryBasis != null ? { deliveryBasis: args.deliveryBasis } : {}),
+        ...(args.scopeBasis != null ? { scopeBasis: args.scopeBasis } : {}),
+        ...(args.qtyMin != null ? { qtyMin: args.qtyMin } : {}),
+        ...(args.qtyMax != null ? { qtyMax: args.qtyMax } : {}),
       }
       const library = await readLibrary()
       let row: Body | undefined = args.rowId ? library.find((r) => r.id === args.rowId) : undefined
@@ -876,7 +990,7 @@ export function createMcpServer(): McpServer {
           notes: '',
         }
       }
-      const next = { ...row, ...fields }
+      const next = { ...row, ...fields, version: Number(row.version ?? 0) + 1 }
       const before = { unitPrice: row.unitPrice ?? null, status: row.status ?? null, rateDate: row.rateDate ?? null }
       const label = `${next.variantLabel || next.materialLabel}: ${args.unitPrice} ${args.currency}/${next.unit}`
       const result: Body = { rowId: next.id, status: 'listed', before }
@@ -916,7 +1030,7 @@ export function createMcpServer(): McpServer {
         type: z.string().optional().describe('Description, e.g. "External wall 150 LGS with cement board"'),
         floor: z.number().int().nullable().optional(),
         quantity: z.number().min(0).optional(),
-        unit: z.string().optional(),
+        unit: z.string().optional().describe('Changing the unit clears the rate unless you give a new unitPrice'),
         unitPrice: z.number().min(0).optional(),
         rateRowId: z.string().optional().describe('Price row the rate came from'),
         widthMm: z.number().min(0).optional(),
@@ -925,13 +1039,14 @@ export function createMcpServer(): McpServer {
         areaM2: z.number().min(0).optional(),
         pageRef: z.number().int().positive().optional(),
         notes: z.string().describe('Source and reasoning, e.g. "A-201 p3 window schedule, 14 nr W2"'),
+        allowDuplicate: z.boolean().optional().describe('Set only when a matching line exists and this really is a separate item. Say why in notes.'),
       },
       annotations: writes,
     },
     async (args, user) => {
       const { project, ws } = await openProject(user, args.projectId, 'edit')
       await ensureWorkspace(ws, project.name)
-      const { lineId, projectId: _ignored, ...fields } = args
+      const { lineId, projectId: _ignored, allowDuplicate, ...fields } = args
       const patch = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
       const { result, version } = await patchWorkspace(ws, actorOf(user), lineId ? 'line.update' : 'line.add', `${lineId ? 'Changed' : 'Added'} bill line ${args.tag || args.type || lineId}`, (body) => {
         const lines: Body[] = Array.isArray(body.lines) ? body.lines : (body.lines = [])
@@ -939,10 +1054,23 @@ export function createMcpServer(): McpServer {
           const at = lines.findIndex((l) => l.id === lineId)
           if (at < 0) throw new ToolError(`No line ${lineId}. Use list_line_items.`)
           const before = lineView(lines[at])
-          lines[at] = { ...lines[at], ...patch, confirmed: false }
-          return { line: lineView(lines[at]), before }
+          // A rate belongs to its unit: AED 720 per m² is not AED 720 per door.
+          const unitChanged = patch.unit !== undefined && normalUnit(patch.unit) !== normalUnit(lines[at].unit)
+          const dropRate = unitChanged && patch.unitPrice === undefined && Number(lines[at].unitPrice) > 0
+          lines[at] = { ...lines[at], ...patch, ...(dropRate ? { unitPrice: 0, rateRowId: undefined } : {}), confirmed: false }
+          return {
+            line: lineView(lines[at]),
+            before,
+            ...(dropRate ? { warning: `The rate of ${before.unitPrice} was per ${before.unit}, so it was cleared when the unit changed to ${patch.unit}. This line needs a rate per ${patch.unit}.` } : {}),
+          }
         }
         if (args.quantity == null || !args.unit || !(args.type || args.tag)) throw new ToolError('A new line needs quantity, unit and a type or tag.')
+        const same = allowDuplicate ? null : findSameLine(lines, patch)
+        if (same) {
+          throw new ToolError(
+            `This is already in the bill (${same.why}): line ${same.line.id}, "${same.line.tag || same.line.type}", ${same.line.quantity} ${same.line.unit}${same.line.floor != null ? `, floor ${same.line.floor}` : ''}${same.line.confirmed ? ', confirmed' : ''}. Change that line with lineId "${same.line.id}", or set allowDuplicate with the reason in notes if it is a separate item.`,
+          )
+        }
         const line: Body = {
           id: `ai-${randomUUID().slice(0, 8)}`,
           tag: '',
@@ -984,6 +1112,103 @@ export function createMcpServer(): McpServer {
         return { removed: lineView(line), reason: args.reason }
       })
       return { ok: true, ...result, version }
+    },
+  )
+
+  tool(
+    'find_duplicate_lines',
+    {
+      title: 'Find duplicate bill lines',
+      description: 'Bill lines that look like the same item billed more than once: same floor and unit with the same tag or description. Check the drawings before removing one.',
+      input: { projectId },
+      annotations: readOnly,
+    },
+    async (args, user) => {
+      const { ws } = await openProject(user, args.projectId, 'view')
+      const row = await readWorkspace(ws)
+      const groups = duplicateGroups(Array.isArray(row?.body.lines) ? row!.body.lines : [])
+      return { groups: groups.map((group) => ({ why: group.why, lines: group.lines.map(lineView) })) }
+    },
+  )
+
+  // ——— dry cost ———
+
+  tool(
+    'get_dry_cost',
+    {
+      title: 'Get dry cost',
+      description: 'The dry cost sheet: material and labour rows with quantity, rate and amount, before mark-ups. Filter to the rows that still need a rate. Quantities come from the bill and the engines.',
+      input: {
+        projectId,
+        kind: z.enum(['material', 'labour', 'both']).default('both'),
+        onlyMissing: z.boolean().default(false).describe('Only rows without a quantity or rate'),
+        limit: z.number().int().min(1).max(500).default(200),
+      },
+      annotations: readOnly,
+    },
+    async (args, user) => {
+      const { ws } = await openProject(user, args.projectId, 'view')
+      const sheet = await readDryCost(ws)
+      const view = (rows: Body[]) => {
+        const wanted = args.onlyMissing ? rows.filter((r) => r.qty == null || r.rate == null) : rows
+        return { total: wanted.length, rows: wanted.slice(0, args.limit).map((r) => ({ ...r, amount: rowAmount(r) })) }
+      }
+      return {
+        totals: dryCostTotals(sheet),
+        ...(args.kind !== 'labour' ? { material: view(sheet.material) } : {}),
+        ...(args.kind !== 'material' ? { labour: view(sheet.labour) } : {}),
+      }
+    },
+  )
+
+  tool(
+    'set_dry_cost_rows',
+    {
+      title: 'Fill dry cost rows',
+      description: 'Set rates, crews and remarks on dry cost rows, or add missing rows, up to 40 at a time. Give rowId to change a row. Put the rate source in remarks. Rows that repeat an existing item are refused with the id of the existing row.',
+      input: {
+        projectId,
+        rows: z
+          .array(
+            z.object({
+              kind: z.enum(['material', 'labour']),
+              rowId: z.string().optional().describe('Row id from get_dry_cost; leave out to add a row'),
+              code: z.string().max(60).optional(),
+              description: z.string().max(400).optional(),
+              trade: z.string().max(80).optional().describe('Labour only'),
+              gang: z.number().min(0).optional().describe('Labour only: crew size'),
+              qty: z.number().min(0).optional(),
+              unit: z.string().max(20).optional(),
+              rate: z.number().min(0).optional().describe('Direct rate per unit in the project currency'),
+              remarks: z.string().max(400).optional(),
+              allowDuplicate: z.boolean().optional(),
+            }),
+          )
+          .min(1)
+          .max(40),
+      },
+      annotations: writes,
+    },
+    async (args, user) => {
+      const { project, ws } = await openProject(user, args.projectId, 'edit')
+      await ensureWorkspace(ws, project.name)
+      const { result, version, totals } = await setDryCostRows(ws, actorOf(user), args.rows as DryCostInput[])
+      return { ok: true, ...result, totals, version }
+    },
+  )
+
+  tool(
+    'remove_dry_cost_row',
+    {
+      title: 'Remove a dry cost row',
+      description: 'Remove a row from the dry cost sheet, for example a duplicate. A row that comes from the bill or an engine stays hidden after this.',
+      input: { projectId, kind: z.enum(['material', 'labour']), rowId: z.string(), reason: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    async (args, user) => {
+      const { ws } = await openProject(user, args.projectId, 'edit')
+      const { result, version, totals } = await removeDryCostRow(ws, actorOf(user), args.kind, args.rowId, args.reason)
+      return { ok: true, ...result, totals, version }
     },
   )
 
@@ -1101,10 +1326,10 @@ export function createMcpServer(): McpServer {
   const offerShape = {
     subject: z.string().max(300).optional(),
     coverNote: z.string().max(6000).optional().describe('Letter text to the client above the price'),
-    validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    paymentTerms: z.array(z.string().max(300)).max(12).optional().describe('Replaces the standard payment terms on this offer'),
+    validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Only a date the team gave. Leave out for the standard validity'),
+    paymentTerms: z.array(z.string().max(300)).max(12).optional().describe('Replaces the standard payment terms on this offer. Only terms the team gave: never make them up'),
     inclusions: z.array(z.object({ description: z.string().max(300), included: z.boolean() })).max(60).optional().describe('Scope list: included and excluded items'),
-    extraTerms: z.array(z.string().max(600)).max(30).optional().describe('Clarifications, qualifications and assumptions'),
+    extraTerms: z.array(z.string().max(600)).max(30).optional().describe('Clarifications, qualifications and assumptions the team gave. Never make up delivery times or exclusions'),
     notes: z.string().max(4000).optional().describe('Internal notes for the team, not printed'),
   }
 
@@ -1124,7 +1349,8 @@ export function createMcpServer(): McpServer {
       const offer = await createOffer(ws, actorOf(user), content as OfferContent, snapshot)
       const warnings: string[] = []
       if (!snapshot) warnings.push('The estimate has not been calculated, so this draft has no price yet.')
-      else if (snapshot.data.gate && !snapshot.data.gate.ready) warnings.push(`The offer cannot be issued yet: ${(snapshot.data.gate.blockers ?? []).join(' ')}`)
+      else if (await snapshotStaleness(ws, snapshot, (await workspaceVersion(ws))?.version ?? 0)) warnings.push('The estimate changed after it was last calculated, so the price on this draft is behind. Open the project in UniQube, then use update_offer_draft with refreshPrice.')
+      if (snapshot?.data.gate && !snapshot.data.gate.ready) warnings.push(`The offer cannot be issued yet: ${(snapshot.data.gate.blockers ?? []).join(' ')}`)
       return { offer, warnings }
     },
   )
@@ -1267,7 +1493,7 @@ export function createMcpServer(): McpServer {
     'get_system_estimate',
     {
       title: 'Get a system estimate',
-      description: 'Read the saved precast, hybrid, pod or LGS-programme estimate for a project. Unsaved projects return the default inputs and the calculated total. A pod estimate includes the floor schedule and the assembly-phase manpower. The priced LGS drawing estimate is still get_estimate.',
+      description: 'Read the saved precast, hybrid, pod or LGS factory-programme estimate for a project. The LGS programme is preliminary and is edited in the LGS studio; it is not the drawing selling price. Unsaved projects return only known drawing figures and no invented quantities, rates or total. A pod estimate includes the floor schedule and the assembly-phase manpower when those were saved. The priced LGS drawing estimate is still get_estimate.',
       input: {
         projectId,
         system: z.enum(['lgs', 'precast', 'hybrid', 'pods']),
@@ -1289,7 +1515,7 @@ export function createMcpServer(): McpServer {
       input: {
         projectId,
         system: z.enum(['lgs', 'precast', 'hybrid', 'pods']),
-        inputs: z.record(z.any()).describe('System inputs. Omitted fields keep the UniQube defaults. Pod estimates send a pods array of bathroom and kitchen rows, plus crewSize, shiftHours and podsPerDay. The assembly plan target is 30 pods per day with 106 people.'),
+        inputs: z.record(z.any()).describe('System inputs. Omitted fields stay empty; UniQube does not invent quantities or rates. A sell total is stored only when every required quantity and rate is present. Pod estimates send a pods array of bathroom and kitchen rows, plus crewSize, shiftHours and podsPerDay.'),
       },
       annotations: writes,
     },

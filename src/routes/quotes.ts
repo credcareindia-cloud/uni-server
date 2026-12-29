@@ -10,8 +10,10 @@ import {
   createQuoteUploadUrl,
   purgeQuoteStorage,
   promoteQuoteDrawingToProject,
+  promoteQuoteModelToProject,
   streamQuoteAttachment,
 } from '../services/quoteFiles.js';
+import { buildSystemForProduct, parseProduct, storedProduct } from '../products.js';
 
 const router = Router();
 
@@ -34,10 +36,11 @@ function readFields(body: Record<string, unknown>) {
   const email = String(body.email || '').trim().toLowerCase();
   const projectName = String(body.projectName || '').trim();
   const note = String(body.note || '').trim();
+  const product = parseProduct(body.product);
   if (name.length < 2) throw createApiError('Name is required', 400);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw createApiError('A valid email is required', 400);
   if (projectName.length < 2) throw createApiError('Project name is required', 400);
-  return { name, email, projectName, note };
+  return { name, email, projectName, note, product };
 }
 
 async function receivingOrganization() {
@@ -68,6 +71,7 @@ function toJson(row: {
   email: string;
   projectName: string;
   note: string;
+  product: string | null;
   drawingName: string | null;
   modelName: string | null;
   source: string;
@@ -83,6 +87,7 @@ function toJson(row: {
     email: row.email,
     projectName: row.projectName,
     note: row.note,
+    product: row.product,
     drawingName: row.drawingName,
     modelName: row.modelName,
     hasDrawing: Boolean(row.drawingName),
@@ -139,6 +144,7 @@ router.post('/', asyncHandler(async (req: AuthenticatedRequest, res: Response) =
       email: fields.email,
       projectName: fields.projectName,
       note: fields.note,
+      product: fields.product,
       source: 'WEB',
     },
   });
@@ -198,6 +204,7 @@ router.post('/manual', asyncHandler(async (req: AuthenticatedRequest, res: Respo
       email: fields.email,
       projectName: fields.projectName,
       note: fields.note,
+      product: parseProduct(req.body?.product, true),
       source: 'MANUAL',
       createdById: user.id,
     },
@@ -325,7 +332,8 @@ router.post('/:id/start', asyncHandler(async (req: AuthenticatedRequest, res: Re
         description: quote.note || null,
         status: 'PLANNING',
         stage: 'TENDER',
-        buildSystem: 'LGS',
+        buildSystem: buildSystemForProduct(storedProduct(quote.product)) ?? 'LGS',
+        product: storedProduct(quote.product),
         organizationId: user.organizationId,
         displayNumber,
         createdBy: user.id,
@@ -337,6 +345,7 @@ router.post('/:id/start', asyncHandler(async (req: AuthenticatedRequest, res: Re
           note: quote.note,
           drawingName: quote.drawingName,
           modelName: quote.modelName,
+          ...(quote.product ? { product: quote.product } : {}),
         },
       },
     });
@@ -369,6 +378,14 @@ router.post('/:id/start', asyncHandler(async (req: AuthenticatedRequest, res: Re
     projectId: result.projectId,
     drawingKey: quote.drawingKey,
     drawingName: quote.drawingName,
+    uploadedBy: user.id,
+  });
+  await promoteQuoteModelToProject({
+    organizationId: user.organizationId,
+    quoteId: quote.id,
+    projectId: result.projectId,
+    modelKey: quote.modelKey,
+    modelName: quote.modelName,
     uploadedBy: user.id,
   });
 

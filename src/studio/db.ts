@@ -5,7 +5,7 @@ const { Pool } = pg
 let pool: pg.Pool | null = null
 let ready: Promise<void> | null = null
 
-const TABLES = /(?<!estimation\.)\b(project_files|foundation_engine|foundation_chat|superstructure_engine|architecture_engine|mep_engine|plan_chat|price_sheet|dry_cost|package_register|projects)\b/g
+const TABLES = /(?<!estimation\.)\b(project_files|foundation_engine|foundation_chat|superstructure_engine|architecture_engine|mep_engine|plan_chat|price_sheet|dry_cost|package_register|sourced_rates|sourced_rules|projects)\b/g
 
 function qualify(text: string) {
   return text.replace(TABLES, 'estimation.$1')
@@ -104,6 +104,18 @@ CREATE TABLE IF NOT EXISTS estimation.package_register (
 CREATE TABLE IF NOT EXISTS estimation.price_sheet (
   id text PRIMARY KEY,
   rows jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS estimation.sourced_rates (
+  id text PRIMARY KEY,
+  body jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'unreviewed',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS estimation.sourced_rules (
+  id text PRIMARY KEY,
+  body jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'unreviewed',
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE estimation.projects ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 0;
@@ -243,6 +255,18 @@ CREATE TABLE IF NOT EXISTS estimation.system_estimates (
   changed_by text,
   PRIMARY KEY (project_id, system)
 );
+CREATE TABLE IF NOT EXISTS estimation.ai_chats (
+  id text PRIMARY KEY,
+  project_id text NOT NULL,
+  user_id text NOT NULL,
+  title text NOT NULL,
+  engine text NOT NULL,
+  model text NOT NULL,
+  messages jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ai_chats_owner ON estimation.ai_chats (project_id, user_id, updated_at DESC);
 `
 
 export function ensureSchema() {

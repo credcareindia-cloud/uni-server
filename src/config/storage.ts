@@ -1,3 +1,4 @@
+import './env.js';
 import {
   S3Client,
   PutObjectCommand,

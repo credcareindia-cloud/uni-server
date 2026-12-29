@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Router } from 'express'
 import { authenticateToken } from '../middleware/auth.js'
+import { handleAiRequest } from '../studio/aiChat.js'
 import { handleAgentPost } from '../studio/estimationAgent.js'
 import { handleStoreRequest } from '../studio/storeApi.js'
 
@@ -63,6 +64,10 @@ studioRouter.use(async (req, res) => {
     const suffix = req.url || '/'
     if (suffix === '/agent' || suffix.startsWith('/agent?')) {
       await proxyAgent(req, res)
+      return
+    }
+    if (suffix.startsWith('/ai/')) {
+      await handleAiRequest(req, res, suffix)
       return
     }
     if (suffix === '/openai' || suffix.startsWith('/openai/') || suffix.startsWith('/openai?')) {

@@ -72,6 +72,7 @@ interface MultiFileProcessingJob {
     description: string;
     status: string;
     buildSystem: string;
+    product: string | null;
     createdBy: string;
     organizationId: string;
   };
@@ -183,6 +184,7 @@ router.post('/multi-file-upload', asyncHandler(async (req: AuthenticatedRequest,
     projectDescription: z.string().max(1000).optional(),
     projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional().default('ACTIVE'),
     buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional().default('LGS'),
+    product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).optional(),
     /** Attach to this project instead of creating one — how a tender gets its model. */
     projectId: z.coerce.number().int().positive().optional(),
   }).parse(req.body);
@@ -230,6 +232,7 @@ router.post('/multi-file-upload', asyncHandler(async (req: AuthenticatedRequest,
         description: projectData.projectDescription || `Project with ${validatedFiles.length} files`,
         status: projectData.projectStatus,
         buildSystem: projectData.buildSystem,
+        product: projectData.product ?? null,
         createdBy: req.user.id,
         organizationId: req.user!.organizationId,
       }
@@ -477,12 +480,14 @@ export function updateMultiFileStatus(
                   description: job.projectBase.description,
                   status: job.projectBase.status as any,
                   buildSystem: job.projectBase.buildSystem as any,
+                  product: job.projectBase.product,
                   organizationId: job.projectBase.organizationId,
                   displayNumber: nextDisplayNumber,
                   metadata: {
                     createdFromMultiFile: true,
                     totalFiles: job.totalFiles,
-                    categories: job.files.map(f => f.category)
+                    categories: job.files.map(f => f.category),
+                    ...(job.projectBase.product ? { product: job.projectBase.product } : {}),
                   },
                   createdBy: job.projectBase.createdBy
                 }

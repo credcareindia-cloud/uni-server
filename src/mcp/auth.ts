@@ -40,7 +40,7 @@ function newToken(prefix: 'uqp' | 'uqa' | 'uqr'): string {
   return `${prefix}_${randomBytes(32).toString('base64url')}`
 }
 
-async function loadUser(userId: string, client: string, tokenId: string): Promise<McpUser | null> {
+export async function loadUser(userId: string, client: string, tokenId: string): Promise<McpUser | null> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: { id: true, name: true, email: true, role: true, permissions: true, organizationId: true },

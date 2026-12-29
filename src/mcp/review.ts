@@ -29,7 +29,9 @@ export function rateProblem(row: Body, today: Date): string | null {
   const name = row.variantLabel || row.materialLabel || row.id
   const status = row.status ?? 'listed'
   if (status === 'seed') return `${name}: placeholder rate, not a real price`
-  if (!(Number(row.unitPrice) > 0)) return `${name}: no rate`
+  const free = Boolean(row.zeroRated) && Number(row.unitPrice) === 0
+  if (!free && !(Number(row.unitPrice) > 0)) return `${name}: unpriced`
+  if (typeof row.validUntil === 'string' && row.validUntil && Date.parse(row.validUntil) < Date.parse(today.toISOString().slice(0, 10))) return `${name}: quote valid until ${row.validUntil}`
   const age = daysSince(row.rateDate, today)
   if (status !== 'verified' || age == null) return `${name}: not verified by a person`
   const limit = VOLATILE.test(`${row.componentLabel} ${row.materialLabel} ${row.variantLabel}`) ? VOLATILE_MAX_AGE_DAYS : RATE_MAX_AGE_DAYS
@@ -75,14 +77,13 @@ export function reviewEstimate(input: ReviewInput): Finding[] {
   // Engines
   const sup = input.engines.superstructure
   const supResult = sup?.result
-  if (!supResult) add({ severity: 'critical', area: 'engines', title: 'Super structure not run', detail: 'Steel weight is still a kg/m² ratio.', action: 'An engineer runs and approves the super structure engine.' })
+  if (!supResult) add({ severity: 'critical', area: 'engines', title: 'Super structure not run', detail: 'Steel weight is still a kg/m² ratio.', action: 'Add the floor plan PDF, or open the project in UniQube so the quantities are worked out.' })
   else {
     const acknowledged = new Set<string>(sup?.overrides?.acknowledged ?? [])
     const red = (supResult.flags ?? []).filter((f: Body) => f.severity === 'red')
     const amber = (supResult.flags ?? []).filter((f: Body) => f.severity === 'amber' && !acknowledged.has(f.key))
     if (red.length) add({ severity: 'critical', area: 'engines', title: `Super structure: ${red.length} red flag${red.length === 1 ? '' : 's'}`, detail: listed(red.map((f: Body) => `${f.code}: ${f.message}`)), action: 'Engineer resolves each flag in the Super structure engine.' })
-    if (amber.length) add({ severity: 'warning', area: 'engines', title: `Super structure: ${amber.length} amber flag${amber.length === 1 ? '' : 's'} not acknowledged`, detail: listed(amber.map((f: Body) => `${f.code}: ${f.message}`)), action: 'Engineer acknowledges or resolves them.' })
-    if (!sup?.overrides?.approvedBy) add({ severity: 'critical', area: 'engines', title: 'Super structure not approved', detail: `Last run ${supResult.ranAt ?? 'unknown'}.`, action: 'Engineer approves the super structure.' })
+    if (amber.length) add({ severity: 'warning', area: 'engines', title: `Super structure: ${amber.length} point${amber.length === 1 ? '' : 's'} to know`, detail: listed(amber.map((f: Body) => `${f.code}: ${f.message}`)), action: 'Check these are acceptable for the offer.' })
     if (Array.isArray(supResult.missingInputs) && supResult.missingInputs.length) add({ severity: 'warning', area: 'inputs', title: 'Super structure inputs missing', detail: listed(supResult.missingInputs.map(String)), action: 'Fill the inputs in the engine settings.' })
   }
   const fnd = input.engines.foundation?.result
@@ -95,12 +96,11 @@ export function reviewEstimate(input: ReviewInput): Finding[] {
     if (!result) continue
     const red = (result.flags ?? []).filter((f: Body) => f.level === 'red')
     if (red.length) add({ severity: 'critical', area: 'engines', title: `${name}: ${red.length} red flag${red.length === 1 ? '' : 's'}`, detail: listed(red.map((f: Body) => String(f.text))), action: `Resolve in the ${name} engine.` })
-    if (!state?.overrides?.approvedBy) add({ severity: 'warning', area: 'engines', title: `${name} not approved`, detail: `Last run ${result.ranAt ?? 'unknown'}.`, action: `Engineer approves ${name} if its lines go on the offer.` })
   }
 
   // Bill lines
   const live = lines.filter((l) => Number(l.quantity) > 0)
-  const unpriced = live.filter((l) => !(Number(l.unitPrice) > 0))
+  const unpriced = live.filter((l) => !(Boolean(l.zeroRated) && Number(l.unitPrice) === 0) && !(Number(l.unitPrice) > 0))
   if (unpriced.length) add({ severity: 'critical', area: 'lines', title: `${unpriced.length} line${unpriced.length === 1 ? '' : 's'} with quantity but no rate`, detail: listed(unpriced.map((l) => `${l.tag || l.id} ${l.type || ''} (${l.quantity} ${l.unit})`.trim())), action: 'Find a rate (search_prices) or ask the team.' })
   const unconfirmed = live.filter((l) => !l.confirmed)
   if (unconfirmed.length) add({ severity: 'warning', area: 'lines', title: `${unconfirmed.length} line${unconfirmed.length === 1 ? '' : 's'} not confirmed`, detail: listed(unconfirmed.map((l) => `${l.tag || l.id}${l.source === 'ai' ? ' (from an agent)' : ''}`)), action: 'A person confirms each line in the app.' })
@@ -142,7 +142,8 @@ export function reviewEstimate(input: ReviewInput): Finding[] {
   if (!job.quoteValidUntil) add({ severity: 'info', area: 'inputs', title: 'No offer validity date', detail: 'The offer will state 30 days.', action: 'Set a validity date if the client asked for one.' })
   const floors: Body[] = Array.isArray(ctx.floors) ? ctx.floors : []
   const noArea = floors.filter((f) => !(Number(f.areaM2) > 0))
-  if (noArea.length) add({ severity: 'warning', area: 'inputs', title: 'Floor areas missing', detail: listed(noArea.map((f) => String(f.name ?? `Level ${f.level}`))), action: 'Allowances are sized from built-up area; take it from the area statement.' })
+  // With a plan, areas come from the measured footprint.
+  if (noArea.length && !(Number((ctx.measured as Body | undefined)?.footprintM2) > 0)) add({ severity: 'warning', area: 'inputs', title: 'Floor areas missing', detail: listed(noArea.map((f) => String(f.name ?? `Level ${f.level}`))), action: 'Allowances are sized from built-up area; take it from the area statement.' })
   if (!String(ctx.scopeNotes ?? '').trim()) add({ severity: 'info', area: 'inputs', title: 'No scope notes', detail: 'Nothing records what the client asked to include or exclude.', action: 'Record scope decisions in memory or scope notes.' })
 
   // Documents

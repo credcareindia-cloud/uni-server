@@ -17,6 +17,7 @@ const createProjectSchema = z.object({
   description: z.string().optional(),
   status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional(),
   buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional(),
+  product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).optional(),
   client: z.string().max(255).optional(),
 });
 
@@ -26,6 +27,7 @@ const updateProjectSchema = z.object({
   status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional(),
   stage: z.enum(['TENDER', 'PROJECT']).optional(),
   buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional(),
+  product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).nullable().optional(),
   metadata: z.record(z.any()).optional(),
 });
 
@@ -140,6 +142,7 @@ router.get('/', asyncHandler(async (req: AuthenticatedRequest, res: Response) =>
     status: project.status,
     stage: project.stage,
     buildSystem: project.buildSystem,
+    product: project.product,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     currentModel: project.currentModel ? {
@@ -252,6 +255,7 @@ router.get('/:id', requireProjectRole('VIEWER'), asyncHandler(async (req: Authen
     status: project.status,
     stage: project.stage,
     buildSystem: project.buildSystem,
+    product: project.product,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     metadata: project.metadata ?? null,
@@ -306,10 +310,15 @@ router.post('/', asyncHandler(async (req: AuthenticatedRequest, res: Response) =
         status: data.status ?? 'PLANNING',
         stage: 'TENDER',
         buildSystem: data.buildSystem ?? 'LGS',
+        product: data.product ?? null,
         organizationId: req.user!.organizationId,
         displayNumber: (highest?.displayNumber || 0) + 1,
         createdBy: req.user!.id,
-        metadata: { createdAsTender: true, ...(data.client ? { client: data.client } : {}) },
+        metadata: {
+          createdAsTender: true,
+          ...(data.client ? { client: data.client } : {}),
+          ...(data.product ? { product: data.product } : {}),
+        },
       },
     });
 
@@ -332,6 +341,7 @@ router.post('/', asyncHandler(async (req: AuthenticatedRequest, res: Response) =
     status: project.status,
     stage: project.stage,
     buildSystem: project.buildSystem,
+    product: project.product,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     metadata: project.metadata ?? null,
@@ -387,6 +397,7 @@ router.put('/:id', requireProjectRole('MANAGER'), asyncHandler(async (req: Authe
       ...(updateData.status && { status: updateData.status }),
       ...(updateData.stage && { stage: updateData.stage }),
       ...(updateData.buildSystem && { buildSystem: updateData.buildSystem }),
+      ...(updateData.product !== undefined && { product: updateData.product }),
       ...(incomingMeta
         ? {
             metadata: {
@@ -432,6 +443,7 @@ router.put('/:id', requireProjectRole('MANAGER'), asyncHandler(async (req: Authe
     status: project.status,
     stage: project.stage,
     buildSystem: project.buildSystem,
+    product: project.product,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     metadata: project.metadata ?? null,

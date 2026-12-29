@@ -1,3 +1,4 @@
+import './config/env.js';
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
@@ -6,7 +7,6 @@ import compression from 'compression';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
 import fileUpload from 'express-fileupload';
-import dotenv from 'dotenv';
 import os from 'os';
 import path from 'path';
 import { mkdirSync } from 'fs';
@@ -39,9 +39,6 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { logger } from './utils/logger.js';
 import { startModelProcessingQueue } from './queue/index.js';
 import { initializeWebSocket } from './services/websocket.js';
-
-// Load environment variables
-dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 4000;

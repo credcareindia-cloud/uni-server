@@ -1,9 +1,11 @@
 import { query } from './db.js'
-import { logActivity, workspaceId, type Actor } from './workspace.js'
+import { logActivity, readSnapshot, workspaceId, type Actor, type Body } from './workspace.js'
 import {
   SYSTEM_CATALOG,
   calculateSystemEstimate,
+  inputsFromDrawing,
   isEstimationSystem,
+  type DrawingFacts,
   type EstimationSystem,
   type SystemEstimateResult,
   type SystemInputs,
@@ -16,14 +18,27 @@ export type SavedSystemEstimate = {
   projectId: string
   system: EstimationSystem
   inputs: SystemInputs
-  result: SystemEstimateResult
+  result: SystemEstimateResult | null
   updatedAt: string | null
   changedBy: string | null
   saved: boolean
+  supported: boolean
+  missing: string[]
 }
 
 function asInputs(value: unknown): SystemInputs {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as SystemInputs) : {}
+}
+
+async function drawingFacts(projectId: string): Promise<DrawingFacts> {
+  const snapshot = await readSnapshot(projectId)
+  const estimate = (snapshot?.data?.estimate ?? {}) as Body
+  const gfaM2 = Number(estimate.gfaM2)
+  const floors = Array.isArray(estimate.floorAreas) ? estimate.floorAreas.length : null
+  return {
+    gfaM2: Number.isFinite(gfaM2) && gfaM2 > 0 ? gfaM2 : null,
+    floors: floors && floors > 0 ? floors : null,
+  }
 }
 
 export async function readSystemEstimate(projectId: string, system: EstimationSystem): Promise<SavedSystemEstimate> {
@@ -33,7 +48,9 @@ export async function readSystemEstimate(projectId: string, system: EstimationSy
     [id, system],
   )
   const saved = row.rows[0]
-  const calculated = calculateSystemEstimate(system, saved ? asInputs(saved.inputs) : null)
+  const calculated = saved
+    ? calculateSystemEstimate(system, asInputs(saved.inputs))
+    : calculateSystemEstimate(system, inputsFromDrawing(system, await drawingFacts(id)))
   return {
     projectId: id,
     system,
@@ -42,6 +59,8 @@ export async function readSystemEstimate(projectId: string, system: EstimationSy
     updatedAt: saved?.updated_at ? new Date(saved.updated_at).toISOString() : null,
     changedBy: saved?.changed_by ?? null,
     saved: Boolean(saved),
+    supported: calculated.supported,
+    missing: calculated.missing,
   }
 }
 
@@ -65,9 +84,12 @@ export async function saveSystemEstimate(projectId: string, system: EstimationSy
      ON CONFLICT (project_id, system) DO UPDATE SET inputs = EXCLUDED.inputs, result = EXCLUDED.result, updated_at = now(), changed_by = EXCLUDED.changed_by`,
     [id, system, JSON.stringify(calculated.inputs), JSON.stringify(calculated.result), changedBy],
   )
-  await logActivity(id, actor, 'system-estimate.save', `Saved the ${system} estimate at AED ${calculated.result.sellTotal.toLocaleString('en-AE')}`, {
+  const summary = calculated.result
+    ? `Saved the ${system} estimate at AED ${calculated.result.sellTotal.toLocaleString('en-AE')}`
+    : `Saved the ${system} draft without a supported total`
+  await logActivity(id, actor, 'system-estimate.save', summary, {
     system,
-    sellTotal: calculated.result.sellTotal,
+    sellTotal: calculated.result?.sellTotal ?? null,
   })
   return readSystemEstimate(id, system)
 }

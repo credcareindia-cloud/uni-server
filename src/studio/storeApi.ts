@@ -4,6 +4,7 @@ import { deleteWorkspaceExtras, actorLabel } from './workspace.js'
 import { appActor, handleWorkspaceRequest } from './workspaceApi.js'
 import { keepDroppedDrawings } from './revisions.js'
 import { SYSTEM_CATALOG, calculateSystemEstimate, isEstimationSystem } from './systemEstimates.js'
+import { loadSourcedRates, loadSourcedRules } from './sourcedStore.js'
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/
 
@@ -85,6 +86,14 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
       send(res, 200, result.rows[0]?.state ?? null)
       return true
     }
+    if (path === '/api/sourced-rates' && req.method === 'GET') {
+      send(res, 200, { rows: await loadSourcedRates() })
+      return true
+    }
+    if (path === '/api/sourced-rules' && req.method === 'GET') {
+      send(res, 200, { rows: await loadSourcedRules() })
+      return true
+    }
     if (path === '/api/package-register' && req.method === 'PUT') {
       const state = JSON.parse((await readBody(req)).toString('utf8'))
       if (!state || typeof state !== 'object' || Array.isArray(state)) {
@@ -153,6 +162,7 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
         body?: unknown
         fileIds?: string[]
         baseVersion?: number
+        dropDrawings?: boolean
       }
       if (!payload.name || !payload.body || typeof payload.body !== 'object') {
         send(res, 400, { error: 'Project name and body are required.' })
@@ -168,7 +178,17 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
             .filter((id): id is string => typeof id === 'string' && ID.test(id))
         : []
       const keep = [...new Set([...(payload.fileIds ?? []).filter((id) => ID.test(id)), ...listed])]
-      await keepDroppedDrawings(projectId, actor, keep)
+      const dropDrawings = payload.dropDrawings === true
+      const current = await query('SELECT body FROM projects WHERE id = $1', [projectId])
+      const currentDocs = Array.isArray((current.rows[0]?.body as { documents?: unknown } | undefined)?.documents)
+        ? ((current.rows[0].body as { documents: unknown[] }).documents)
+        : []
+      // An incomplete tab can save an empty Documents list. Keep the stored drawings unless the estimator removed them.
+      if (!dropDrawings && listed.length === 0 && currentDocs.length > 0) {
+        send(res, 409, { error: 'This save would remove drawings from the estimate.', version: null, changedBy: null })
+        return true
+      }
+      if (dropDrawings || keep.length > 0 || currentDocs.length === 0) await keepDroppedDrawings(projectId, actor, keep)
       // With a base version the write only lands on the version the tab loaded, so an agent's change is never overwritten.
       const written = await query(
         `INSERT INTO projects (id, name, created_at, updated_at, body, version, changed_by) VALUES ($1, $2, $3, $4, $5::jsonb, 1, $7)
@@ -188,7 +208,11 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
         return true
       }
       const version = Number(written.rows[0].version)
-      await query('DELETE FROM project_files WHERE project_id = $1 AND NOT (doc_id = ANY($2::text[]))', [projectId, keep])
+      if (keep.length) {
+        await query('DELETE FROM project_files WHERE project_id = $1 AND NOT (doc_id = ANY($2::text[]))', [projectId, keep])
+      } else if (dropDrawings) {
+        await query('DELETE FROM project_files WHERE project_id = $1', [projectId])
+      }
       const stored = keep.length
         ? await query('SELECT doc_id FROM project_files WHERE project_id = $1 AND doc_id = ANY($2::text[])', [projectId, keep])
         : { rows: [] as Array<{ doc_id: string }> }
@@ -207,6 +231,7 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
       await query('DELETE FROM dry_cost WHERE project_id = $1', [projectId])
       await query('DELETE FROM foundation_chat WHERE project_id = $1', [projectId])
       await query('DELETE FROM plan_chat WHERE project_id = $1', [projectId])
+      await query('DELETE FROM estimation.ai_chats WHERE project_id = $1', [projectId])
       await query('DELETE FROM projects WHERE id = $1', [projectId])
       send(res, 200, { ok: true })
       return true
@@ -297,19 +322,27 @@ export async function handleStoreRequest(req: IncomingMessage, res: ServerRespon
     }
 
     if (parts[3] === 'dry-cost' && parts.length === 4) {
+      // `rev` changes on every save. A tab holding an older sheet is told to reload instead of
+      // overwriting rows that an agent or a colleague filled in the meantime.
       if (req.method === 'GET') {
-        const result = await query('SELECT state FROM dry_cost WHERE project_id = $1', [projectId])
-        send(res, 200, result.rows[0]?.state ?? null)
+        const result = await query('SELECT state, extract(epoch FROM updated_at)::text AS rev FROM dry_cost WHERE project_id = $1', [projectId])
+        send(res, 200, result.rows[0] ? { ...(result.rows[0].state as object), rev: result.rows[0].rev } : null)
         return true
       }
       if (req.method === 'PUT') {
-        const state = JSON.parse((await readBody(req)).toString('utf8'))
-        await query(
-          `INSERT INTO dry_cost (project_id, state, updated_at) VALUES ($1, $2::jsonb, now())
-           ON CONFLICT (project_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()`,
-          [projectId, JSON.stringify(state)],
+        const { rev, ...state } = JSON.parse((await readBody(req)).toString('utf8')) as { rev?: string | null } & Record<string, unknown>
+        const saved = await query(
+          `INSERT INTO dry_cost AS d (project_id, state, updated_at) VALUES ($1, $2::jsonb, clock_timestamp())
+           ON CONFLICT (project_id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+           WHERE $3::text IS NULL OR extract(epoch FROM d.updated_at)::text = $3::text
+           RETURNING extract(epoch FROM updated_at)::text AS rev`,
+          [projectId, JSON.stringify(state), typeof rev === 'string' ? rev : null],
         )
-        send(res, 200, { ok: true })
+        if (!saved.rows[0]) {
+          send(res, 409, { error: 'The dry cost sheet was changed elsewhere.' })
+          return true
+        }
+        send(res, 200, { ok: true, rev: saved.rows[0].rev })
         return true
       }
     }

@@ -20,8 +20,8 @@ const MIME_BY_EXT: Record<string, string> = {
   ifc: 'application/x-step',
 };
 
-/** Marketing site caps drawings at 4 MB; staff manual uploads may be larger. */
-export const MAX_QUOTE_DRAWING_BYTES = Number(process.env.QUOTE_DRAWING_MAX_BYTES || 25 * 1024 * 1024);
+/** Staff request drawings may be up to 50 MB. */
+export const MAX_QUOTE_DRAWING_BYTES = Number(process.env.QUOTE_DRAWING_MAX_BYTES || 50 * 1024 * 1024);
 export const MAX_QUOTE_MODEL_BYTES = Number(process.env.QUOTE_MODEL_MAX_BYTES || 500 * 1024 * 1024);
 
 export function quoteContentType(filename: string, fallback?: string): string {
@@ -265,5 +265,43 @@ export async function promoteQuoteDrawingToProject(params: {
   } catch (error) {
     // Starting the project should not fail because the drawing copy failed — staff can re-upload.
     logger.error(`Failed to promote quote drawing ${quoteId} → project ${projectId}`, error);
+  }
+}
+
+/** Copy a quote IFC into project Documents so the 3D file stays with the job. */
+export async function promoteQuoteModelToProject(params: {
+  organizationId: string;
+  quoteId: string;
+  projectId: number;
+  modelKey: string | null;
+  modelName: string | null;
+  uploadedBy: string;
+}): Promise<void> {
+  const { quoteId, projectId, modelKey, modelName, uploadedBy } = params;
+  if (!isObjectKey(modelKey) || !modelName) return;
+
+  const ext = modelName.split('.').pop()?.toLowerCase() || 'ifc';
+  const destKey = `documents/${projectId}/drawings/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+  const contentType = quoteContentType(modelName);
+
+  try {
+    await storageService.copyObject(modelKey, destKey, contentType);
+    const head = await storageService.headObject(modelKey);
+
+    await prisma.projectDocument.create({
+      data: {
+        projectId,
+        category: DocumentCategory.DRAWINGS,
+        name: modelName,
+        originalFilename: modelName,
+        storageKey: destKey,
+        mimeType: contentType,
+        sizeBytes: BigInt(head?.contentLength ?? 0),
+        uploadedBy,
+      },
+    });
+    logger.info(`Promoted quote ${quoteId} model to project ${projectId} document`);
+  } catch (error) {
+    logger.error(`Failed to promote quote model ${quoteId} → project ${projectId}`, error);
   }
 }

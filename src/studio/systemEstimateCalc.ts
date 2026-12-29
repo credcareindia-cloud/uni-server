@@ -140,6 +140,69 @@ function finish(system: EstimationSystem, lines: EstimateLine[], marginPct: numb
   }
 }
 
+export type DrawingFacts = {
+  gfaM2: number | null
+  floors: number | null
+}
+
+const REQUIRED_FIELDS: Record<EstimationSystem, string[]> = {
+  lgs: ['gfaM2', 'wallCount', 'levels', 'sqftPerDay', 'wallsPerShift', 'steelKgPerM2', 'supplyAedKg', 'installAedM2', 'boardAedM2', 'marginPct'],
+  precast: [
+    'floors', 'gfaM2', 'wallAreaM2', 'slabAreaM2', 'stairFlights', 'coreCount', 'wallThicknessMm', 'slabThicknessMm',
+    'rebarKgPerM3', 'wallSupplyAedM2', 'slabSupplyAedM2', 'stairAedEach', 'coreAedEach', 'connectionAedEach',
+    'craneAedDay', 'transportAedLoad', 'installAedM2', 'villaM2PerDay', 'marginPct',
+  ],
+  hybrid: [
+    'floors', 'gfaM2', 'precastSharePct', 'lgsSharePct', 'podCount', 'connectionCount', 'wallSupplyAedM2', 'slabSupplyAedM2',
+    'lgsAedM2', 'siteBuiltAedM2', 'podAedEach', 'connectionAedEach', 'villaM2PerDay', 'sqftPerDay', 'podsPerDay', 'marginPct',
+  ],
+  pods: [
+    'bathroomFrameAed', 'bathroomMepAed', 'bathroomWaterproofAed', 'bathroomFinishAedM2', 'bathroomFixtureAed',
+    'kitchenFrameAed', 'kitchenMepAed', 'kitchenFinishAedM2', 'kitchenFixtureAed', 'labourAedHour', 'crewSize',
+    'shiftHours', 'transportAedEach', 'installAedEach', 'podsPerDay', 'marginPct',
+  ],
+}
+
+function enteredNumber(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function hasEnteredNumber(inputs: SystemInputs, key: string): boolean {
+  return enteredNumber(inputs[key]) != null
+}
+
+/** Known drawing figures only. Missing quantities and rates stay empty. */
+export function inputsFromDrawing(system: EstimationSystem, facts: DrawingFacts | null | undefined): SystemInputs {
+  const next: SystemInputs = {}
+  const gfaM2 = facts?.gfaM2 != null && facts.gfaM2 > 0 ? facts.gfaM2 : null
+  const floors = facts?.floors != null && facts.floors > 0 ? Math.round(facts.floors) : null
+  if (gfaM2 != null) next.gfaM2 = gfaM2
+  if (floors != null) {
+    if (system === 'lgs') next.levels = floors
+    if (system === 'precast' || system === 'hybrid') next.floors = floors
+  }
+  return next
+}
+
+export function missingEstimateInputs(system: EstimationSystem, inputs: SystemInputs): string[] {
+  const missing = REQUIRED_FIELDS[system].filter((key) => !hasEnteredNumber(inputs, key))
+  if (system === 'pods') {
+    const rows = Array.isArray(inputs.pods) ? (inputs.pods as PodRow[]) : []
+    if (!rows.length) missing.push('pods')
+    rows.forEach((row, index) => {
+      if (!(row.qty > 0) || !(row.lengthM > 0) || !(row.widthM > 0)) missing.push(`pods[${index}]`)
+    })
+  }
+  return missing
+}
+
+export function isEstimateSupported(system: EstimationSystem, inputs: SystemInputs): boolean {
+  return missingEstimateInputs(system, inputs).length === 0
+}
+
+/** Company catalogue figures, kept for reference. Unsaved estimates do not apply these automatically. */
 export function defaultInputs(system: EstimationSystem): SystemInputs {
   if (system === 'lgs') {
     return {
@@ -257,21 +320,22 @@ export const POD_PHASES: PodPhase[] = [
 ]
 
 function mergeInputs(system: EstimationSystem, raw: SystemInputs | null | undefined): SystemInputs {
-  const base = defaultInputs(system)
-  if (!raw || typeof raw !== 'object') return base
-  const next: SystemInputs = { ...base, ...raw }
+  const next: SystemInputs = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {}
   if (system === 'pods') {
-    const rows = Array.isArray(raw.pods) ? raw.pods : base.pods
+    const rows = Array.isArray(next.pods) ? next.pods : []
     next.pods = (rows as unknown[]).slice(0, 40).map((row, index) => {
       const item = row && typeof row === 'object' ? (row as Record<string, unknown>) : {}
       const kind: PodKind = item.kind === 'kitchen' ? 'kitchen' : 'bathroom'
+      const qty = enteredNumber(item.qty)
+      const lengthM = enteredNumber(item.lengthM)
+      const widthM = enteredNumber(item.widthM)
       return {
         id: typeof item.id === 'string' && item.id ? item.id.slice(0, 40) : `pod-${index + 1}`,
         name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 80) : kind === 'kitchen' ? 'Kitchen pod' : 'Bathroom pod',
         kind,
-        qty: clamp(Math.round(n(item.qty, 1)), 0, 5000),
-        lengthM: clamp(n(item.lengthM, kind === 'kitchen' ? 3.2 : 2.4), 0.8, 12),
-        widthM: clamp(n(item.widthM, kind === 'kitchen' ? 2.6 : 1.8), 0.8, 8),
+        qty: qty == null ? 0 : clamp(Math.round(qty), 0, 5000),
+        lengthM: lengthM == null ? 0 : clamp(lengthM, 0.8, 12),
+        widthM: widthM == null ? 0 : clamp(widthM, 0.8, 8),
       } satisfies PodRow
     })
   }
@@ -472,7 +536,7 @@ function calculatePods(inputs: SystemInputs): SystemEstimateResult {
     )
   }
   const factoryDays = podCount > 0 ? Math.max(1, Math.ceil(podCount / podsPerDay)) : 0
-  const schedule = Array.isArray(inputs.schedule) ? (inputs.schedule as PodScheduleRow[]) : PALM_GROVE_SCHEDULE
+  const schedule = Array.isArray(inputs.schedule) ? (inputs.schedule as PodScheduleRow[]) : []
   const result = finish('pods', lines.filter((item) => item.quantity > 0), marginPct, {
     podCount,
     bathroomCount,
@@ -502,8 +566,15 @@ export function normalizeInputs(system: EstimationSystem, raw: SystemInputs | nu
   return mergeInputs(system, raw)
 }
 
-export function calculateSystemEstimate(system: EstimationSystem, raw: SystemInputs | null | undefined): { inputs: SystemInputs; result: SystemEstimateResult } {
+export function calculateSystemEstimate(system: EstimationSystem, raw: SystemInputs | null | undefined): {
+  inputs: SystemInputs
+  result: SystemEstimateResult | null
+  supported: boolean
+  missing: string[]
+} {
   const inputs = mergeInputs(system, raw)
+  const missing = missingEstimateInputs(system, inputs)
+  if (missing.length) return { inputs, result: null, supported: false, missing }
   const result = system === 'lgs'
     ? calculateLgs(inputs)
     : system === 'precast'
@@ -511,5 +582,5 @@ export function calculateSystemEstimate(system: EstimationSystem, raw: SystemInp
       : system === 'hybrid'
         ? calculateHybrid(inputs)
         : calculatePods(inputs)
-  return { inputs, result }
+  return { inputs, result, supported: true, missing: [] }
 }

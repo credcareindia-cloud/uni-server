@@ -89,6 +89,8 @@ model Project {
   status         ProjectStatus @default(PLANNING)
   stage          ProjectStage  @default(PROJECT)
   buildSystem    BuildSystem   @default(LGS) @map("build_system")
+  /// One of the six offerings. Null means unclassified legacy data; never inferred.
+  product        String?
   createdBy      String        @map("created_by")
   organizationId String        @map("organization_id")
   createdAt      DateTime      @default(now()) @map("created_at")
@@ -588,6 +590,8 @@ model QuoteRequest {
   email          String
   projectName    String      @map("project_name")
   note           String      @default("")
+  /// One of the six offerings. Null means the visitor or staff did not classify it.
+  product        String?
   drawingKey     String?     @map("drawing_key")
   drawingName    String?     @map("drawing_name")
   modelKey       String?     @map("model_key")
