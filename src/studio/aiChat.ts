@@ -37,6 +37,7 @@ import { listSources, loadSource } from '../mcp/sources.js'
 import { logger } from '../utils/logger.js'
 import { query } from './db.js'
 import { duplicateGroups, normalUnit } from './lineMatch.js'
+import { postDesignChat } from './designChat.js'
 import { localModel } from './localModel.js'
 import { describeSelection, readAttachedSelection, validateProposal, type GeometrySelection } from './geometrySelection.js'
 import { ensureWorkspace, listMemory, readEngine, readSnapshot, readWorkspace, snapshotStaleness, workspaceVersion, type Body } from './workspace.js'
@@ -180,7 +181,10 @@ async function listModels() {
   ]
 }
 
-function engineOf(model: string): Engine | null {
+/** The local model, set up for chat. */
+export const localChatModel = (model: string) => localModel(model, { baseUrl: OLLAMA_URL, contextTokens: LOCAL_CONTEXT })
+
+export function engineOf(model: string): Engine | null {
   if (model === LOCAL_MODEL) return 'local'
   return CLOUD_MODELS.some((m) => m.id === model) ? 'cloud' : null
 }
@@ -501,7 +505,7 @@ ${brief}`
 
 const MAX_BODY = 8 * 1024 * 1024
 
-async function readJson<T>(req: IncomingMessage): Promise<T> {
+export async function readJson<T>(req: IncomingMessage): Promise<T> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
@@ -514,13 +518,13 @@ async function readJson<T>(req: IncomingMessage): Promise<T> {
   return (raw ? JSON.parse(raw) : {}) as T
 }
 
-function send(res: ServerResponse, status: number, body: unknown) {
+export function send(res: ServerResponse, status: number, body: unknown) {
   res.statusCode = status
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify(body))
 }
 
-function friendly(error: unknown, engine: Engine): string {
+export function friendly(error: unknown, engine: Engine): string {
   const status = (error as { statusCode?: number })?.statusCode
   const message = error instanceof Error ? error.message : String(error)
   if (error instanceof ToolError) return message
@@ -614,7 +618,7 @@ async function postChat(req: IncomingMessage, res: ServerResponse, user: McpUser
     model = openai.responses(chat.model)
     tools.web_search = openai.tools.webSearch({ searchContextSize: 'medium', userLocation: { type: 'approximate', country: 'AE' } }) as ToolSet[string]
   } else {
-    model = localModel(chat.model, { baseUrl: OLLAMA_URL, contextTokens: LOCAL_CONTEXT })
+    model = localChatModel(chat.model)
   }
 
   const abort = new AbortController()
@@ -680,6 +684,10 @@ export async function handleAiRequest(req: IncomingMessage, res: ServerResponse,
   try {
     if (parts[1] === 'models' && method === 'GET') {
       send(res, 200, { models: await listModels() })
+      return
+    }
+    if (parts[1] === 'design' && method === 'POST') {
+      await postDesignChat(req, res, user)
       return
     }
     if (parts[1] === 'projects' && /^p?\d+$/.test(parts[2] ?? '')) {

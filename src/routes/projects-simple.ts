@@ -15,7 +15,7 @@ router.use(authenticateToken);
 const createProjectSchema = z.object({
   name: z.string().min(1, 'Project name is required').max(255, 'Project name too long'),
   description: z.string().optional(),
-  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional(),
+  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional(),
   buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional(),
   product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).optional(),
   client: z.string().max(255).optional(),
@@ -24,7 +24,7 @@ const createProjectSchema = z.object({
 const updateProjectSchema = z.object({
   name: z.string().min(1, 'Project name is required').max(255, 'Project name too long').optional(),
   description: z.string().optional(),
-  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional(),
+  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional(),
   stage: z.enum(['TENDER', 'PROJECT']).optional(),
   buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional(),
   product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).nullable().optional(),
@@ -34,7 +34,7 @@ const updateProjectSchema = z.object({
 const querySchema = z.object({
   page: z.string().transform(val => parseInt(val) || 1).optional(),
   limit: z.string().transform(val => Math.min(parseInt(val) || 10000, 10000)).optional(),
-  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional(),
+  status: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional(),
   search: z.string().optional(),
 });
 

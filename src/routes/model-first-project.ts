@@ -18,7 +18,7 @@ router.use(authenticateToken);
 const createProjectWithModelSchema = z.object({
   projectName: z.string().min(1).max(255),
   projectDescription: z.string().max(1000).optional(),
-  projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional().default('ACTIVE'),
+  projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional().default('ACTIVE'),
 });
 
 /**

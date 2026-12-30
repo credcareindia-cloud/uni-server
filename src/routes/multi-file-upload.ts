@@ -31,7 +31,7 @@ router.use(authenticateToken);
 const multiFileUploadSchema = z.object({
   projectName: z.string().min(1).max(255),
   projectDescription: z.string().max(1000).optional(),
-  projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional().default('ACTIVE'),
+  projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional().default('ACTIVE'),
   files: z.array(z.object({
     fileName: z.string(),
     category: z.enum(['structure', 'mep', 'electrical', 'other']),
@@ -182,7 +182,7 @@ router.post('/multi-file-upload', asyncHandler(async (req: AuthenticatedRequest,
   const projectData = z.object({
     projectName: z.string().min(1).max(255),
     projectDescription: z.string().max(1000).optional(),
-    projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED']).optional().default('ACTIVE'),
+    projectStatus: z.enum(['PLANNING', 'ACTIVE', 'ON_HOLD', 'COMPLETED', 'CANCELLED', 'DEMO']).optional().default('ACTIVE'),
     buildSystem: z.enum(['LGS', 'PRECAST', 'HYBRID']).optional().default('LGS'),
     product: z.enum(['warehouse', 'modular', 'pods', 'lgs', 'precast-hybrid', 'facade']).optional(),
     /** Attach to this project instead of creating one — how a tender gets its model. */
